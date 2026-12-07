@@ -57,15 +57,16 @@ def verify_approval_receipts(client, application, settings) -> None:
     target = settings.library_folder / "postgres-approval-test.md"
     target.write_text("initial", encoding="utf-8")
 
-    def propose(*_args, **_kwargs):
-        yield {"type": "tool_call_start", "index": 0, "id": "proposal", "name": "write_file"}
-        yield {
-            "type": "tool_call_args", "index": 0,
-            "arguments": json.dumps({"path": target.name, "content": "approved content"}),
-        }
-        yield {"type": "tool_calls_complete"}
-
-    def pending_proposal():
+    def pending_proposal(proposed_content: str):
+        # A write whose content already matches the document is deliberately a
+        # no-op. Each receipt scenario must propose a real, distinct change.
+        def propose(*_args, **_kwargs):
+            yield {"type": "tool_call_start", "index": 0, "id": "proposal", "name": "write_file"}
+            yield {
+                "type": "tool_call_args", "index": 0,
+                "arguments": json.dumps({"path": target.name, "content": proposed_content}),
+            }
+            yield {"type": "tool_calls_complete"}
         with mock.patch.object(application.state.agent_service, "provider_stream", side_effect=propose):
             response = client.post("/api/v1/agent/chat", json={
                 "message": "Update the named test document", "api_key": "fixture-only",
@@ -88,7 +89,7 @@ def verify_approval_receipts(client, application, settings) -> None:
             assert "waiting_approval" in states
         return conversation_id, approval["id"]
 
-    conversation_id, proposal_id = pending_proposal()
+    conversation_id, proposal_id = pending_proposal("approved content")
     assert target.read_text(encoding="utf-8") == "initial"
     endpoint = f"/api/v1/agent/conversations/{conversation_id}/approvals/{proposal_id}"
     assert client.get(endpoint).json()["approval"]["status"] == "pending"
@@ -111,7 +112,8 @@ def verify_approval_receipts(client, application, settings) -> None:
     matching = [item for item in groups if item.get("conversation_id") == conversation_id]
     assert sum(len(item.get("operations", [])) for item in matching) == 1
 
-    stale_conversation, stale_approval = pending_proposal()
+    stale_conversation, stale_approval = pending_proposal("stale proposed content")
+    assert target.read_text(encoding="utf-8") == "approved content"
     target.write_text("newer user content", encoding="utf-8")
     stale_endpoint = f"/api/v1/agent/conversations/{stale_conversation}/approvals/{stale_approval}"
     stale_decision = {
