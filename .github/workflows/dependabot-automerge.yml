@@ -1,0 +1,61 @@
+name: Dependabot auto-merge
+
+on:
+  workflow_run:
+    workflows: [CI, CodeQL]
+    types: [completed]
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Report eligible Dependabot PRs without merging"
+        type: boolean
+        required: true
+        default: true
+
+permissions: {}
+
+# A merge changes main. Reconcile other candidates after they rebase and pass CI.
+concurrency:
+  group: dependabot-automerge-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  reconcile:
+    if: >-
+      github.repository == 'wink-wink-wink555/MarkiNote' &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.actor.login == 'dependabot[bot]' &&
+      github.event.workflow_run.actor.id == 49699333 &&
+      github.event.workflow_run.conclusion == 'success'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      checks: read
+      contents: write
+      pull-requests: read
+      statuses: read
+    steps:
+      # workflow_run and schedule use the default-branch SHA. Never check out
+      # the PR, download its artifacts, install its packages, or run its code.
+      - name: Check out trusted main policy
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Evaluate and merge eligible Dependabot PRs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APPLY: ${{ github.event_name != 'workflow_dispatch' || !inputs.dry_run }}
+        shell: bash
+        run: |
+          if [[ "$APPLY" == "true" ]]; then
+            python3 -m infra.ci.dependabot_automerge --apply
+          else
+            python3 -m infra.ci.dependabot_automerge
+          fi

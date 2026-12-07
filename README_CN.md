@@ -54,7 +54,18 @@ MarkiNote 则承担 **AI Agent 驱动的文档与知识管理应用层**：负�
 
 在 FinNote 场景下，两套系统通过 HTTP / MCP 服务链路协同工作，形成：
 
-**自然语言提问 → AI Agent 任务理解 → FinanceMCP 工具调用 → 金融数据获取 → AI 智能分析 → Markdown 文档生成与沉淀 → 持续编辑与知识管理**
+```mermaid
+flowchart TD
+    Request(["自然语言提问"])
+    Understand["AI Agent 任务理解"]
+    Invoke["FinanceMCP 工具调用"]
+    Retrieve["金融数据获取"]
+    Analyze["AI 智能分析"]
+    Document["Markdown 文档生成与沉淀"]
+    Manage(["持续编辑与知识管理"])
+
+    Request --> Understand --> Invoke --> Retrieve --> Analyze --> Document --> Manage
+```
 
 因此，MarkiNote 不仅可以作为一个通用的自托管 Markdown 工作区与 AI Agent 文档操作系统，也可以作为 FinNote 的智能投研工作台，将实时金融数据、AI 分析能力与长期文档资产管理连接在同一套工作流中。
 
@@ -383,6 +394,8 @@ VITE_API_PROXY=http://127.0.0.1:8000 npm run dev --prefix apps/web
 Web 应用默认为 <http://127.0.0.1:5173>。Swagger UI 位于 <http://127.0.0.1:8000/api/docs>，ReDoc 位于 `/api/redoc`，原始契约位于 `/api/openapi.json`。已提交的快照、生成的 TypeScript 客户端和 Agent 事件 AsyncAPI 契约位于 `packages/api-client/`。
 
 ## ✅ 验证与证据
+
+Dependabot 依赖更新仅在通过所有必需的 CI 与 CodeQL 检查后，才可能按照[受限自动合并策略](.github/DEPENDABOT_AUTOMERGE.md)自动合并。其他用户提交的 PR 不在自动处理范围内。
 
 从仓库根目录运行公开质量门禁：
 
