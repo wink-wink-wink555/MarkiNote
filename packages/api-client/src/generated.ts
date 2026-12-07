@@ -598,7 +598,10 @@ export interface components {
         BackupState: "active" | "completed" | "abandoned" | "quarantined";
         /** Body_upload_document_api_v1_documents_upload_post */
         Body_upload_document_api_v1_documents_upload_post: {
-            /** File */
+            /**
+             * File
+             * Format: binary
+             */
             file: string;
             /**
              * Path
