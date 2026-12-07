@@ -1477,7 +1477,6 @@ void i18n.use(initReactI18next).init({
   },
   lng: savedLanguage,
   fallbackLng: 'zh-CN',
-  showSupportNotice: false,
   interpolation: { escapeValue: false },
 });
 
