@@ -21,7 +21,22 @@ export default defineConfig({
       '/auth': { target: process.env.VITE_API_PROXY ?? 'http://127.0.0.1:8000', changeOrigin: true },
     },
   },
-  build: { target: 'es2022', sourcemap: false, chunkSizeWarningLimit: 700 },
+  build: {
+    target: 'es2022',
+    sourcemap: false,
+    chunkSizeWarningLimit: 700,
+    rollupOptions: {
+      output: {
+        // Math and diagram rendering remain lazy. KaTeX 0.19 and Mermaid's
+        // independent KaTeX runtime must not inflate the tiny auto-render chunk.
+        manualChunks(id) {
+          if (id.endsWith('/node_modules/katex/dist/katex.mjs')) {
+            return id.includes('/node_modules/mermaid/node_modules/') ? 'katex-mermaid' : 'katex';
+          }
+        },
+      },
+    },
+  },
   test: {
     environment: 'jsdom',
     include: ['src/**/*.test.{ts,tsx}'],

@@ -6,8 +6,8 @@ from collections.abc import Iterator
 from datetime import datetime
 from typing import Any, Literal, Protocol
 
-AgentRunState = Literal["running", "completed", "failed", "cancelled"]
-TerminalAgentRunState = Literal["completed", "failed", "cancelled"]
+AgentRunState = Literal["running", "completed", "failed", "cancelled", "waiting_approval", "waiting_input"]
+TerminalAgentRunState = Literal["completed", "failed", "cancelled", "waiting_approval", "waiting_input"]
 AgentRunData = dict[str, Any]
 
 
@@ -37,6 +37,15 @@ class AgentRunJournal(Protocol):
     ) -> bool: ...
 
     def inspect(self, run_id: str, request_id: str) -> AgentRunData | None: ...
+
+    def resolve_waiting(
+        self,
+        run_id: str,
+        request_id: str,
+        state: TerminalAgentRunState,
+        *,
+        error_code: str | None = None,
+    ) -> bool: ...
 
     def reconcile_running(self, *, limit: int = 1000, apply: bool = False) -> int:
         """Count or terminalize one bounded batch left by a stopped sole writer."""

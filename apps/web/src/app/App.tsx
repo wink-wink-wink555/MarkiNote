@@ -33,7 +33,7 @@ import { ResizeHandle } from '@/shared/ui/ResizeHandle';
 const themes: ThemePreference[] = ['light', 'dark', 'blue', 'pink'];
 
 const clamp = (value: number, minimum: number, maximum: number) => Math.min(maximum, Math.max(minimum, value));
-const DRAWER_LAYOUT_MAX_WIDTH = 980;
+const DRAWER_LAYOUT_MAX_WIDTH = 1199;
 const PANEL_TRANSITION_MS = 240;
 const focusableSelector = [
   'a[href]',
@@ -119,7 +119,7 @@ function useDrawerFocus(
       applyPanelSemantics();
       if (!panel) return [];
       return [...panel.querySelectorAll<HTMLElement>(focusableSelector)]
-        .filter((element) => !element.hidden && element.getAttribute('aria-hidden') !== 'true');
+        .filter((element) => !element.closest('[hidden], details:not([open]) > :not(summary)') && element.getAttribute('aria-hidden') !== 'true');
     };
     const focusPanel = () => {
       const [first] = drawerFocusables();
@@ -197,6 +197,7 @@ function WorkspaceApp() {
   const [theme, setTheme] = useState<ThemePreference>(initialPreferences.theme);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [aiOpen, setAiOpen] = useState(initialPreferences.aiOpen);
+  const [aiRunning, setAiRunning] = useState(false);
   const [aiLoaded, setAiLoaded] = useState(initialPreferences.aiOpen);
   const [sidebarOpen, setSidebarOpen] = useState(initialPreferences.sidebarOpen);
   const [activeDrawerPanel, setActiveDrawerPanel] = useState<'library-panel' | 'ai-panel' | ''>(
@@ -214,8 +215,10 @@ function WorkspaceApp() {
   const fileSelectionSequence = useRef(0);
   const confirmDiscard = useCallback(() => window.confirm(t('discardConfirm')), [t]);
   const workspace = useDocumentWorkspace(selectedFile, { confirmDiscard });
-  const sidebarVisible = sidebarOpen && (!drawerLayout || activeDrawerPanel === 'library-panel');
-  const aiVisible = aiOpen && (!drawerLayout || activeDrawerPanel === 'ai-panel');
+  const currentWorkspace = useRef({ selectedFile, workspace });
+  currentWorkspace.current = { selectedFile, workspace };
+  const sidebarVisible = drawerLayout ? activeDrawerPanel === 'library-panel' : sidebarOpen;
+  const aiVisible = drawerLayout ? activeDrawerPanel === 'ai-panel' : aiOpen;
   const activeDrawer = drawerLayout ? activeDrawerPanel : '';
   const drawerOpen = Boolean(activeDrawer);
   const transitionDuration = reducedMotion ? 0 : PANEL_TRANSITION_MS;
@@ -278,31 +281,50 @@ function WorkspaceApp() {
     const saved = await flushDocumentChange();
     if (sequence !== fileSelectionSequence.current) return false;
     if (!saved && !confirmDiscard()) return false;
+    currentWorkspace.current.selectedFile = path;
     setSelectedFile(path);
     if (drawerLayout) setActiveDrawerPanel('');
     return true;
   };
   const itemChanged = (before: string, after?: string) => {
-    if (!(selectedFile === before || selectedFile.startsWith(`${before}/`))) return;
-    if (!after) { setSelectedFile(''); return; }
-    setSelectedFile(`${after}${selectedFile.slice(before.length)}`);
+    filesChanged('external', [{ type: after ? 'move_item' : 'delete_item', path: before, target: after }]);
   };
   const filesChanged = useCallback((
-    source: 'ai' | 'rollback',
+    source: 'external' | 'ai' | 'rollback',
     mutations?: DocumentMutation[],
   ) => {
-    void queryClient.invalidateQueries({ queryKey: ['library'] });
-    const nextSelectedFile = selectedPathAfterMutations(selectedFile, mutations);
-    if (nextSelectedFile !== selectedFile) {
-      setSelectedFile(nextSelectedFile);
+    for (const key of ['library', 'library-search', 'library-folders', 'library-trash']) {
+      void queryClient.invalidateQueries({ queryKey: [key] });
+    }
+    const { selectedFile: activeFile, workspace: activeWorkspace } = currentWorkspace.current;
+    const snapshot = activeWorkspace.currentSnapshot();
+    const nextSelectedFile = selectedPathAfterMutations(activeFile, mutations);
+    if (nextSelectedFile !== activeFile) {
+      if (!nextSelectedFile && snapshot.dirty) {
+        void activeWorkspace.refreshExternal(source, activeFile);
+        return;
+      }
+      if (nextSelectedFile) activeWorkspace.preserveDraftForMove(nextSelectedFile, activeFile);
+      currentWorkspace.current.selectedFile = nextSelectedFile;
+      setSelectedFile((current) => current === activeFile ? nextSelectedFile : current);
       return;
     }
-    void workspace.refreshExternal(source).then((outcome) => {
+    void activeWorkspace.refreshExternal(source, activeFile).then((outcome) => {
       if (outcome === 'missing') {
-        setSelectedFile((current) => current === selectedFile ? '' : current);
+        if (!currentWorkspace.current.workspace.currentSnapshot().dirty) {
+          setSelectedFile((current) => current === activeFile ? '' : current);
+        }
       }
     });
-  }, [queryClient, selectedFile, workspace]);
+  }, [queryClient]);
+  const prepareChatContext = useCallback(async (contextFile: string, attachments: string[]) => {
+    const { selectedFile: activeFile, workspace: activeWorkspace } = currentWorkspace.current;
+    if (!activeFile || (contextFile !== activeFile && !attachments.includes(activeFile))) return true;
+    if (!await activeWorkspace.flushPendingSave()) return false;
+    const snapshot = activeWorkspace.currentSnapshot();
+    if (!snapshot.ready || snapshot.conflicted || snapshot.dirty || snapshot.path !== activeFile) return false;
+    return contextFile === activeFile ? { contextVersion: snapshot.version } : true;
+  }, []);
 
   const layoutStyle = {
     '--sidebar-width': `clamp(220px, ${sidebarWidth}px, 28vw)`,
@@ -310,7 +332,6 @@ function WorkspaceApp() {
   } as CSSProperties;
   const closeSidebar = useCallback(() => {
     if (drawerLayout) {
-      setSidebarOpen(false);
       setActiveDrawerPanel('');
     } else {
       setSidebarOpen(false);
@@ -319,7 +340,6 @@ function WorkspaceApp() {
   }, [aiOpen, drawerLayout]);
   const closeAi = useCallback(() => {
     if (drawerLayout) {
-      setAiOpen(false);
       setActiveDrawerPanel('');
     } else {
       setAiOpen(false);
@@ -329,8 +349,6 @@ function WorkspaceApp() {
   const toggleSidebar = () => {
     const next = !sidebarVisible;
     if (drawerLayout) {
-      if (next) setSidebarOpen(true);
-      else setSidebarOpen(false);
       setActiveDrawerPanel(next ? 'library-panel' : '');
       return;
     }
@@ -341,8 +359,6 @@ function WorkspaceApp() {
     const next = !aiVisible;
     if (next) setAiLoaded(true);
     if (drawerLayout) {
-      if (next) setAiOpen(true);
-      else setAiOpen(false);
       setActiveDrawerPanel(next ? 'ai-panel' : '');
       return;
     }
@@ -380,7 +396,7 @@ function WorkspaceApp() {
     <a className="skip-link" href="#workspace-main">{t('skipToWorkspace', { defaultValue: 'Skip to workspace' })}</a>
     <header className="app-topbar">
       <div className="topbar-brand"><button ref={sidebarToggle} className="icon-button sidebar-toggle" onClick={toggleSidebar} aria-label={t('library')} title={t('library')} aria-controls="library-panel" aria-expanded={sidebarVisible}>{sidebarVisible ? <PanelLeftClose size={19} aria-hidden="true" /> : <Menu size={19} aria-hidden="true" />}</button><span className="brand-mark"><NotebookPen size={17} aria-hidden="true" /></span><strong translate="no">{t('appName')}</strong></div>
-      <div className="topbar-actions"><button className="icon-button topbar-icon-action" onClick={() => setSettingsOpen(true)} aria-label={t('settings')} title={t('settings')}><Settings size={18} aria-hidden="true" /></button><button ref={aiToggle} className={`icon-button topbar-icon-action ai-toggle ${aiVisible ? 'active' : ''}`} onClick={toggleAi} onPointerEnter={() => void loadChatPanel()} onFocus={() => void loadChatPanel()} aria-label={t('ai')} title={t('ai')} aria-controls="ai-panel" aria-expanded={aiVisible}><Bot size={19} aria-hidden="true" /></button></div>
+      <div className="topbar-actions"><button className="icon-button topbar-icon-action" onClick={() => setSettingsOpen(true)} aria-label={t('settings')} title={t('settings')}><Settings size={18} aria-hidden="true" /></button><button ref={aiToggle} className={`icon-button topbar-icon-action ai-toggle ${aiVisible ? 'active' : ''}`} onClick={toggleAi} onPointerEnter={() => void loadChatPanel()} onFocus={() => void loadChatPanel()} aria-label={t('ai')} title={aiRunning ? t('thinking') : t('ai')} data-running={aiRunning || undefined} aria-controls="ai-panel" aria-expanded={aiVisible}><Bot size={19} aria-hidden="true" /></button></div>
     </header>
     <div className="app-body">
       {drawerLayout && <div
@@ -417,7 +433,7 @@ function WorkspaceApp() {
         inert={!aiVisible ? true : undefined}
       >
         {aiLoaded && <Suspense fallback={aiPresent ? <aside id="ai-panel" className="ai-panel ai-panel-loading" aria-label={t('ai')} aria-busy="true"><span>{t('loading')}</span></aside> : null}>
-          <ChatPanel open={aiPresent} active={aiVisible} onClose={closeAi} contextFile={selectedFile} language={i18n.language} onFilesChanged={filesChanged} />
+          <ChatPanel onActivityChange={setAiRunning} open={aiPresent} active={aiVisible} onClose={closeAi} contextFile={selectedFile} language={i18n.language} onFilesChanged={filesChanged} beforeSend={prepareChatContext} />
         </Suspense>}
       </div>
     </div>

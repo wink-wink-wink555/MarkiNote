@@ -238,7 +238,7 @@ a {
   color: var(--danger) !important;
 }
 
-input,
+input:where(:not([type="checkbox"], [type="radio"], [type="range"], [type="file"])),
 textarea,
 select {
   width: 100%;
@@ -260,13 +260,13 @@ textarea::placeholder {
   opacity: 1;
 }
 
-input:hover:not(:disabled),
+input:where(:not([type="checkbox"], [type="radio"], [type="range"], [type="file"])):hover:not(:disabled),
 textarea:hover:not(:disabled),
 select:hover:not(:disabled) {
   border-color: var(--text-faint);
 }
 
-input:focus,
+input:where(:not([type="checkbox"], [type="radio"], [type="range"], [type="file"])):focus,
 textarea:focus,
 select:focus {
   border-color: var(--focus);

@@ -11,6 +11,8 @@ vi.mock('@/features/editor/model/useDocumentWorkspace', () => ({
   useDocumentWorkspace: (path: string) => ({
     source: '# Local draft', setSource: vi.fn(), html: '', title: path, mode: 'preview' as const, setMode: vi.fn(), dirty: Boolean(path), loading: false, saving: false, error: '', conflict: null, largeFile: false,
     save: vi.fn(), flushPendingSave, refreshPreview: vi.fn(), reloadFromDisk: vi.fn(), refreshExternal: vi.fn(), keepLocal: vi.fn(), loadDiskVersion: vi.fn(),
+    currentSnapshot: () => ({ path, version: 'v1', ready: !!path, conflicted: false, dirty: Boolean(path) }),
+    preserveDraftForMove: vi.fn(),
   }),
 }));
 

@@ -196,7 +196,7 @@ def test_provider_http_error_never_echoes_upstream_body() -> None:
 
     serialized = repr(events)
     assert events == [
-        {"type": "error", "message": "AI 服务拒绝了请求，请检查配置后重试"}
+        {"type": "error", "code": "provider_authentication_failed"}
     ]
     assert "upstream-secret" not in serialized
     assert "document-body" not in serialized

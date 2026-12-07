@@ -26,14 +26,17 @@ class DocumentService:
         items, normalized = self.storage.list_directory(self._text(path, "path"))
         return {"items": items, "current_path": normalized}
 
-    def search(self, query: str, *, limit: int = 80) -> dict[str, Any]:
+    def search(self, query: str, *, limit: int = 80, scope: str = "names") -> dict[str, Any]:
         clean_query = self._text(query, "query", allow_empty=False).strip()
         if not clean_query:
             raise DocumentValidationError("搜索关键词不能为空")
-        return self.storage.search(clean_query, limit=max(1, min(int(limit), 200)))
+        return self.storage.search(clean_query, limit=max(1, min(int(limit), 200)), scope=scope)
 
     def read(self, path: str) -> dict[str, Any]:
         return self.storage.read(self._text(path, "path", allow_empty=False))
+
+    def resource_state(self, path: str, *, mode: str = "tree") -> str | None:
+        return self.storage.resource_state(self._text(path, "path"), mode=mode)
 
     def save(
         self,
@@ -76,30 +79,37 @@ class DocumentService:
             content,
         )
 
-    def move(self, source: str, target: str) -> dict[str, Any]:
+    def move(
+        self, source: str, target: str, *, expected_state: str | None = None,
+        expected_target_state: str | None = None,
+    ) -> dict[str, Any]:
         return self.storage.move(
             self._text(source, "source", allow_empty=False),
             self._text(target, "target"),
+            expected_state=expected_state,
+            expected_target_state=expected_target_state,
         )
 
-    def rename(self, old_path: str, new_name: str) -> dict[str, Any]:
+    def rename(self, old_path: str, new_name: str, *, expected_state: str | None = None) -> dict[str, Any]:
         return self.storage.rename(
             self._text(old_path, "old_path", allow_empty=False),
             self._text(new_name, "new_name", allow_empty=False),
+            expected_state=expected_state,
         )
 
-    def relocate(self, source: str, destination: str) -> dict[str, Any]:
+    def relocate(self, source: str, destination: str, *, expected_state: str | None = None) -> dict[str, Any]:
         return self.storage.relocate(
             self._text(source, "source", allow_empty=False),
             self._text(destination, "destination", allow_empty=False),
+            expected_state=expected_state,
         )
 
-    def delete(self, path: str) -> dict[str, Any]:
-        return self.storage.delete(self._text(path, "path", allow_empty=False))
+    def delete(self, path: str, *, expected_state: str | None = None) -> dict[str, Any]:
+        return self.storage.delete(self._text(path, "path", allow_empty=False), expected_state=expected_state)
 
-    def delete_with_external_snapshot(self, path: str) -> dict[str, Any]:
+    def delete_with_external_snapshot(self, path: str, *, expected_state: str | None = None) -> dict[str, Any]:
         return self.storage.delete_with_external_snapshot(
-            self._text(path, "path", allow_empty=False)
+            self._text(path, "path", allow_empty=False), expected_state=expected_state
         )
 
     def check_updates(self, path: str = "", file: str = "") -> dict[str, Any]:

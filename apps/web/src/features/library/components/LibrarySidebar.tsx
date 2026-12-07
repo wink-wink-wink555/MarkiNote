@@ -9,7 +9,7 @@ import { useDebouncedValue } from '@/shared/lib/useDebouncedValue';
 import { DropdownMenu } from '@/shared/ui/DropdownMenu';
 import { Modal } from '@/shared/ui/Modal';
 import { useToast } from '@/shared/ui/Toast';
-import { libraryApi } from '../api/libraryApi';
+import { libraryApi, type SearchScope } from '../api/libraryApi';
 import {
   buildFolderTree,
   initiallyExpandedMovePaths,
@@ -32,7 +32,7 @@ interface Props {
 type DialogState =
   | { kind: 'none' }
   | { kind: 'create-file' | 'create-folder' }
-  | { kind: 'rename' | 'move'; item: LibraryItem };
+  | { kind: 'rename' | 'move'; item: LibraryItem; expectedState: string };
 
 function uploadTarget(root: string, file: File): string {
   const relative = file.webkitRelativePath;
@@ -49,9 +49,14 @@ export function LibrarySidebar({ currentPath, selectedFile, onPathChange, onSele
   const searchInput = useRef<HTMLInputElement>(null);
   const searchId = useId();
   const [query, setQuery] = useState('');
+  const [scope, setScope] = useState<SearchScope>('names');
+  const [trashOpen, setTrashOpen] = useState(false);
+  const preparingRef = useRef(false);
   const [dialog, setDialog] = useState<DialogState>({ kind: 'none' });
   const [name, setName] = useState('');
   const [destination, setDestination] = useState<string | null>(null);
+  const [targetState, setTargetState] = useState<string | null>(null);
+  const targetStateSequence = useRef(0);
   const [moveExpandedPaths, setMoveExpandedPaths] = useState<Set<string>>(() => new Set(['']));
   const [uploading, setUploading] = useState(false);
   const [preparingOperation, setPreparingOperation] = useState(false);
@@ -66,12 +71,13 @@ export function LibrarySidebar({ currentPath, selectedFile, onPathChange, onSele
     refetchInterval: active ? 8_000 : false,
   });
   const searchResults = useQuery({
-    queryKey: ['library-search', debouncedQuery],
-    queryFn: ({ signal }) => libraryApi.search(debouncedQuery, signal),
+    queryKey: ['library-search', debouncedQuery, scope],
+    queryFn: ({ signal }) => libraryApi.search(debouncedQuery, scope, signal),
     enabled: active && Boolean(debouncedQuery),
     staleTime: 30_000,
   });
   const folders = useQuery({ queryKey: ['library-folders'], queryFn: libraryApi.folders, enabled: dialog.kind === 'move' });
+  const trash = useQuery({ queryKey: ['library-trash'], queryFn: libraryApi.trash, enabled: trashOpen });
   const waitingForSearch = searching && debouncedQuery !== normalizedQuery;
   const visibleItems = searching
     ? (waitingForSearch ? [] : searchResults.data?.items ?? [])
@@ -85,6 +91,7 @@ export function LibrarySidebar({ currentPath, selectedFile, onPathChange, onSele
       queryClient.invalidateQueries({ queryKey: ['library'] }),
       queryClient.invalidateQueries({ queryKey: ['library-search'] }),
       queryClient.invalidateQueries({ queryKey: ['library-folders'] }),
+      queryClient.invalidateQueries({ queryKey: ['library-trash'] }),
     ]);
   };
   const operation = useMutation({
@@ -94,10 +101,10 @@ export function LibrarySidebar({ currentPath, selectedFile, onPathChange, onSele
         return libraryApi.createFile(currentPath, fileName);
       }
       if (dialog.kind === 'create-folder') return libraryApi.createFolder(currentPath, name);
-      if (dialog.kind === 'rename') return libraryApi.rename(dialog.item.path, name);
+      if (dialog.kind === 'rename') return libraryApi.rename(dialog.item.path, name, dialog.expectedState);
       if (dialog.kind === 'move') {
-        if (destination === null) throw new Error(t('chooseDestination'));
-        return libraryApi.move(dialog.item.path, destination);
+        if (destination === null || !targetState) throw new Error(t('chooseDestination'));
+        return libraryApi.move(dialog.item.path, destination, dialog.expectedState, targetState);
       }
       throw new Error('No operation selected');
     },
@@ -105,23 +112,49 @@ export function LibrarySidebar({ currentPath, selectedFile, onPathChange, onSele
       const before = 'item' in dialog ? dialog.item.path : '';
       const newPath = 'new_path' in result && typeof result.new_path === 'string' ? result.new_path : undefined;
       if (before) onItemChanged(before, newPath);
-      setDialog({ kind: 'none' }); setName(''); setDestination(null);
+      setDialog({ kind: 'none' }); setName(''); setDestination(null); setTargetState(null);
       await invalidate(); toast(t('operationDone'), 'success');
     },
     onError: (error) => toast(errorMessage(error), 'error'),
   });
   const deleteMutation = useMutation({
-    mutationFn: libraryApi.delete,
-    onSuccess: async (_, path) => { onItemChanged(path); await invalidate(); toast(t('operationDone'), 'success'); },
+    mutationFn: ({ path, expectedState }: { path: string; expectedState: string }) => libraryApi.delete(path, expectedState),
+    onSuccess: async (_, { path }) => { onItemChanged(path); await invalidate(); toast(t('operationDone'), 'success'); },
+    onError: (error) => toast(errorMessage(error), 'error'),
+  });
+  const restoreMutation = useMutation({
+    mutationFn: libraryApi.restoreTrash,
+    onSuccess: async () => { await invalidate(); toast(t('operationDone'), 'success'); },
     onError: (error) => toast(errorMessage(error), 'error'),
   });
 
   const openCreate = (kind: 'create-file' | 'create-folder') => { setName(''); setDialog({ kind }); };
-  const openRename = (item: LibraryItem) => { setName(item.name); setDialog({ kind: 'rename', item }); };
-  const openMove = (item: LibraryItem) => {
-    setDestination(null);
-    setMoveExpandedPaths(initiallyExpandedMovePaths(item.path));
-    setDialog({ kind: 'move', item });
+  const prepareItemOperation = async (item: LibraryItem, kind: 'rename' | 'move' | 'delete') => {
+    if (preparingRef.current || operation.isPending || deleteMutation.isPending) return;
+    preparingRef.current = true;
+    setPreparingOperation(true);
+    try {
+      // Flush a selected draft before taking the state the user will approve.
+      if (!await onBeforeItemChange(item.path)) return;
+      const { state: expectedState } = await libraryApi.state(item.path);
+      if (kind === 'delete') {
+        if (window.confirm(t('deleteConfirm', { name: item.name }))) {
+          await deleteMutation.mutateAsync({ path: item.path, expectedState });
+        }
+      } else {
+        setName(item.name);
+        setDestination(null);
+        setTargetState(null);
+        targetStateSequence.current++;
+        setMoveExpandedPaths(initiallyExpandedMovePaths(item.path));
+        setDialog({ kind, item, expectedState });
+      }
+    } catch (caught) {
+      if (kind !== 'delete' || !deleteMutation.isError) toast(errorMessage(caught), 'error');
+    } finally {
+      preparingRef.current = false;
+      setPreparingOperation(false);
+    }
   };
   const pickUpload = (directory: boolean) => {
     if (uploading) return;
@@ -205,8 +238,23 @@ export function LibrarySidebar({ currentPath, selectedFile, onPathChange, onSele
       return next;
     });
   };
+  const selectMoveDestination = async (path: string) => {
+    const sequence = ++targetStateSequence.current;
+    setDestination(path);
+    setTargetState(null);
+    try {
+      const { state } = await libraryApi.state(path, 'identity');
+      if (targetStateSequence.current === sequence) setTargetState(state);
+    } catch (caught) {
+      if (targetStateSequence.current === sequence) {
+        setDestination(null);
+        toast(errorMessage(caught), 'error');
+      }
+    }
+  };
   const submitOperation = async () => {
-    if (preparingOperation || operation.isPending) return;
+    if (preparingRef.current || preparingOperation || operation.isPending) return;
+    preparingRef.current = true;
     setPreparingOperation(true);
     try {
       if ('item' in dialog && !await onBeforeItemChange(dialog.item.path)) return;
@@ -214,6 +262,7 @@ export function LibrarySidebar({ currentPath, selectedFile, onPathChange, onSele
     } catch {
       // The mutation's onError callback owns the user-facing error.
     } finally {
+      preparingRef.current = false;
       setPreparingOperation(false);
     }
   };
@@ -232,6 +281,7 @@ export function LibrarySidebar({ currentPath, selectedFile, onPathChange, onSele
     <div className="sidebar-heading">
       <div><h2>{t('library')}</h2></div>
       <div className="toolbar-actions">
+        <button type="button" className="icon-button touch-target" title={t('trashTitle')} aria-label={t('trashTitle')} onClick={() => setTrashOpen(true)}><Trash2 size={16} aria-hidden="true" /></button>
         <button
           type="button"
           className={`icon-button touch-target has-tooltip ${activeFetching ? 'is-loading' : ''}`}
@@ -260,6 +310,7 @@ export function LibrarySidebar({ currentPath, selectedFile, onPathChange, onSele
       />
       <input ref={fileInput} disabled={uploading} hidden multiple type="file" onChange={(event) => void handleUpload(event)} />
     </div>
+    <div className="library-search-row">
     <div className={`search-box ${query ? 'has-query' : ''}`}>
       <Search size={15} aria-hidden="true" />
       <label className="visually-hidden" htmlFor={searchId}>{t('search')}</label>
@@ -281,6 +332,9 @@ export function LibrarySidebar({ currentPath, selectedFile, onPathChange, onSele
         title={t('clearSearch')}
       ><X size={14} aria-hidden="true" /></button> : null}
     </div>
+    <select className="search-scope" aria-label={t('searchScope')} value={scope} onChange={event => setScope(event.target.value as SearchScope)}>
+      <option value="names">{t('searchNames')}</option><option value="content">{t('searchContent')}</option>
+    </select></div>
     <nav className="breadcrumbs" aria-label={t('breadcrumbs')}>
       <button
         type="button"
@@ -326,11 +380,9 @@ export function LibrarySidebar({ currentPath, selectedFile, onPathChange, onSele
           onClick={() => void openItem(item)}
         >
           <span className={`file-icon ${item.type}`}>{item.type === 'folder' ? <Folder size={19} aria-hidden="true" /> : <FileText size={19} aria-hidden="true" />}</span>
-          <span className="file-copy"><strong title={item.name}>{item.name}</strong><small>{[
-            searching ? item.path : '',
-            formatBytes(item.size),
-            formatTime(item.modified),
-          ].filter(Boolean).join(' · ')}</small></span>
+          <span className="file-copy" title={[item.path, formatBytes(item.size), formatTime(item.modified)].filter(Boolean).join(' · ')}>
+            <strong>{item.name}</strong>{searching && <small>{item.path}</small>}
+          </span>
         </button>
         <DropdownMenu
           className="row-menu"
@@ -339,19 +391,14 @@ export function LibrarySidebar({ currentPath, selectedFile, onPathChange, onSele
           trigger={<MoreHorizontal size={17} aria-hidden="true" />}
           triggerClassName="icon-button touch-target has-tooltip"
           items={[
-            { id: 'rename', label: t('rename'), icon: <Pencil size={14} aria-hidden="true" />, onSelect: () => openRename(item) },
-            { id: 'move', label: t('move'), icon: <FolderInput size={14} aria-hidden="true" />, onSelect: () => openMove(item) },
+            { id: 'rename', label: t('rename'), icon: <Pencil size={14} aria-hidden="true" />, onSelect: () => void prepareItemOperation(item, 'rename') },
+            { id: 'move', label: t('move'), icon: <FolderInput size={14} aria-hidden="true" />, onSelect: () => void prepareItemOperation(item, 'move') },
             {
               id: 'delete',
               label: t('delete'),
               icon: <Trash2 size={14} aria-hidden="true" />,
               className: 'danger',
-              onSelect: () => {
-                if (!window.confirm(t('deleteConfirm', { name: item.name }))) return;
-                void (async () => {
-                  if (await onBeforeItemChange(item.path)) deleteMutation.mutate(item.path);
-                })();
-              },
+              onSelect: () => void prepareItemOperation(item, 'delete'),
             },
           ]}
         />
@@ -375,10 +422,11 @@ export function LibrarySidebar({ currentPath, selectedFile, onPathChange, onSele
         </div> : null}
         {dialog.kind === 'move' && !folders.isPending && !folders.isError ? <div className="move-picker">
           <div className="picker-summary">
-            <p>{t('chooseDestination')}</p>
+            <div><p>{t('chooseDestination')}</p><small>{t('moveNamingHint')}</small></div>
             {destination !== null ? <output aria-live="polite">
               <span>{t('destination')}</span>
               <strong>/{destination || t('root')}</strong>
+              {!targetState && <span role="status">{t('loading')}</span>}
             </output> : null}
           </div>
           <LibraryTreePicker
@@ -393,7 +441,7 @@ export function LibrarySidebar({ currentPath, selectedFile, onPathChange, onSele
             initialFocusPath={destination ?? ''}
             getNodeState={moveNodeState}
             onToggleFolder={toggleMoveFolder}
-            onSelect={(node) => setDestination(node.path)}
+            onSelect={(node) => void selectMoveDestination(node.path)}
             onRetry={() => void folders.refetch()}
           />
           {validMoveDestinationCount === 0
@@ -403,9 +451,15 @@ export function LibrarySidebar({ currentPath, selectedFile, onPathChange, onSele
         <div className="modal-actions"><button type="button" className="button" disabled={operation.isPending || preparingOperation} onClick={() => setDialog({ kind: 'none' })}>{t('cancel')}</button><button
           type="submit"
           className="button button-primary"
-          disabled={operation.isPending || preparingOperation || (dialog.kind === 'move' && (destination === null || folders.isPending || folders.isError))}
+          disabled={operation.isPending || preparingOperation || (dialog.kind === 'move' && (destination === null || !targetState || folders.isPending || folders.isError))}
         >{operationIcon}{operation.isPending ? t('loading') : preparingOperation ? t('saving') : operationLabel}</button></div>
       </form>
+    </Modal>
+    <Modal open={trashOpen} title={t('trashTitle')} onClose={() => setTrashOpen(false)} dismissible={!restoreMutation.isPending} size="medium">
+      <div className="modal-body form-stack" aria-busy={trash.isPending || restoreMutation.isPending}>
+        {trash.isPending ? <p role="status">{t('loading')}</p> : trash.isError ? <div role="alert"><p>{errorMessage(trash.error)}</p><button type="button" className="button" onClick={() => void trash.refetch()}>{t('retry')}</button></div> : !trash.data?.items.length ? <p role="status">{t('trashEmpty')}</p> : <ul className="trash-items">{trash.data.items.map((item) => <li key={item.id}><div><strong title={item.original_path}>{item.original_path}</strong><small>{[formatTime(item.deleted_at), formatBytes(item.size)].filter(Boolean).join(' · ')}</small></div><button type="button" className="button button-small" disabled={restoreMutation.isPending} aria-label={`${t('restoreTrash')} ${item.original_path}`} onClick={() => restoreMutation.mutate(item.id)}>{t('restoreTrash')}</button></li>)}</ul>}
+        {restoreMutation.isError && <p role="alert">{errorMessage(restoreMutation.error)}</p>}
+      </div>
     </Modal>
   </aside>;
 }

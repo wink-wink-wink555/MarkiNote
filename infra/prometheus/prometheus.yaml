@@ -25,4 +25,4 @@ scrape_configs:
     static_configs:
       - targets: [otel-collector:8889]
         labels:
-        component: application
+          component: application

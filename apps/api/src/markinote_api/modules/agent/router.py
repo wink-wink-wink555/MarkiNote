@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 from collections.abc import Callable, Iterator
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import StreamingResponse
 from starlette.concurrency import run_in_threadpool
 from starlette.types import Receive, Scope, Send
@@ -14,6 +14,8 @@ from markinote_api.modules.agent.schemas import (
     AgentEvent,
     ChatRequest,
     ProvidersResponse,
+    ReviewPage,
+    ToolResultEventData,
     ValidateKeyRequest,
     ValidateKeyResponse,
 )
@@ -51,7 +53,12 @@ def get_service(request: Request) -> AgentService:
 def providers(request: Request) -> dict[str, object]:
     return {
         "providers": get_providers_info(),
-        "limits": {"max_attachment_files": request.app.state.settings.max_attachment_files},
+        "limits": {
+            "max_attachment_files": min(100, request.app.state.settings.max_attachment_files),
+            "max_message_chars": min(32 * 1024, request.app.state.settings.max_message_chars),
+            "max_attachment_bytes": request.app.state.settings.max_attachment_bytes,
+            "max_attachment_total_bytes": request.app.state.settings.max_attachment_total_bytes,
+        },
         "serverKeyConfigured": bool(
             request.app.state.settings.ai_api_key
             and request.app.state.settings.ai_api_key.get_secret_value()
@@ -63,6 +70,24 @@ def providers(request: Request) -> dict[str, object]:
 def validate_key(body: ValidateKeyRequest) -> dict[str, object]:
     ok, message = validate_api_key(body.provider, body.api_key.get_secret_value())
     return {"success": ok, "message": message}
+
+
+@router.get(
+    "/conversations/{conversation_id}/approvals/{approval_id}",
+    response_model=ToolResultEventData,
+)
+def approval_status(
+    conversation_id: str,
+    approval_id: str,
+    service: AgentService = Depends(get_service),
+) -> dict[str, object]:
+    return service.approval_status(conversation_id, approval_id)
+
+
+@router.get("/conversations/{conversation_id}/approvals/{approval_id}/preview", response_model=ReviewPage)
+def review_page(conversation_id: str, approval_id: str, offset: int = Query(0, ge=0),
+                service: AgentService = Depends(get_service)) -> dict[str, object]:
+    return service.review_page(conversation_id, approval_id, offset)
 
 
 @router.post(

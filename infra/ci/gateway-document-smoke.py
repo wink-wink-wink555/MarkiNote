@@ -319,25 +319,43 @@ def main() -> None:
         "SSE sequence contract changed",
     )
 
+    initial_markdown = "# Gateway smoke v1\n\n" + "Stable validator. " * 80
     created, _ = request(
         opener,
         "POST",
         f"{base_url}/api/v1/documents/files",
         expected_status=200,
         headers=origin_headers,
-        payload={"path": "", "name": document_name, "content": "# Gateway smoke v1"},
+        payload={"path": "", "name": document_name, "content": initial_markdown},
     )
     require(created.get("success") is True and created.get("path") == document_name, "create failed")
 
-    read_v1, _ = request(
+    read_v1, read_headers = request(
         opener,
         "GET",
         f"{base_url}/api/v1/documents/content?{document_query}",
         expected_status=200,
     )
     version_v1 = read_v1.get("version")
-    require(read_v1.get("content") == "# Gateway smoke v1", "initial content did not round-trip")
+    require(read_v1.get("content") == initial_markdown, "initial content did not round-trip")
     require(isinstance(version_v1, str) and bool(version_v1), "initial version is missing")
+    tag_v1 = next((value for header, value in read_headers.items() if header.lower() == "etag"), "")
+    require(tag_v1.startswith('"') and tag_v1.endswith('"'), "strong ETag missing")
+    encoded_read, encoded_headers = request(
+        opener, "GET", f"{base_url}/api/v1/documents/content?{document_query}",
+        expected_status=200, headers={"Accept-Encoding": "gzip"},
+    )
+    require(encoded_read == read_v1, "representation changed across encodings")
+    require(next((v for k, v in encoded_headers.items() if k.lower() == "etag"), "") == tag_v1,
+            "gateway changed the strong validator")
+    request(
+        opener, "GET", f"{base_url}/api/v1/documents/content?{document_query}",
+        expected_status=304, headers={"If-None-Match": tag_v1},
+    )
+    request(
+        opener, "PUT", f"{base_url}/api/v1/documents/content?{document_query}",
+        expected_status=428, headers=origin_headers, payload={"content": "blind write"},
+    )
 
     updated_markdown = "# Gateway smoke v2\n\nSaved through the same-origin gateway."
     saved, _ = request(
@@ -345,10 +363,15 @@ def main() -> None:
         "PUT",
         f"{base_url}/api/v1/documents/content?{document_query}",
         expected_status=200,
-        headers={**origin_headers, "If-Match": f'"{version_v1}"'},
+        headers={**origin_headers, "If-Match": tag_v1},
         payload={"content": updated_markdown},
     )
     require(saved.get("success") is True and saved.get("version") != version_v1, "save failed")
+    request(
+        opener, "PUT", f"{base_url}/api/v1/documents/content?{document_query}",
+        expected_status=412, headers={**origin_headers, "If-Match": tag_v1},
+        payload={"content": "stale write"},
+    )
 
     read_v2, _ = request(
         opener,
@@ -369,10 +392,14 @@ def main() -> None:
     html = previewed.get("html")
     require(isinstance(html, str) and "<h1" in html and "Gateway smoke v2" in html, "preview failed")
 
+    state, _ = request(
+        opener, "GET", f"{base_url}/api/v1/documents/state?{document_query}", expected_status=200,
+    )
+    deletion_query = urllib.parse.urlencode({"path": document_name, "expectedState": state["state"]})
     deleted, _ = request(
         opener,
         "DELETE",
-        f"{base_url}/api/v1/documents?{document_query}",
+        f"{base_url}/api/v1/documents?{deletion_query}",
         expected_status=200,
         headers=origin_headers,
     )

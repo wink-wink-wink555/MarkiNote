@@ -48,8 +48,6 @@ The original Flask-based lightweight edition is preserved on the [`lite`](https:
 
 MarkiNote has been integrated with [FinanceMCP](https://github.com/guangxiangdebizi/FinanceMCP) to form **FinNote**, an intelligent financial document system designed for financial research, AI-assisted analysis, and long-term knowledge preservation. The project participated in the Shanghai Collegiate Computer Application Ability Competition and received a Second Prize.
 
-🌐 **Live Demo: [https://finvestai.top/](https://finvestai.top/)**
-
 Within the FinNote architecture, [FinanceMCP](https://github.com/guangxiangdebizi/FinanceMCP) serves as the financial data and tool service layer. Built with Node.js, Express, and the Model Context Protocol (MCP) SDK, it exposes 19 standardized MCP tools that provide AI agents with access to stocks, funds, bonds, macroeconomic data, financial news, technical indicators, and multi-market financial data.
 
 MarkiNote serves as the **AI Agent-powered document and knowledge management application layer**. It receives and organizes users' natural-language tasks, presents financial data and model-generated analysis inside an editable Markdown workspace, and turns the resulting analysis into manageable, traceable, and reusable document assets.
@@ -64,10 +62,10 @@ As a result, MarkiNote can be used not only as a general-purpose self-hosted Mar
 
 | Capability | What is implemented | Current boundary |
 |---|---|---|
-| Library | Tree browsing, filename/path filtering, upload, create, save, move, rename, and recoverable delete | The Web UI does not yet list or restore trash; the API does |
+| Library | Tree browsing, explicit filename/path or body search, upload, create, save, move, rename, trash listing and restore | Search results and document sizes are bounded by configured limits |
 | Editor | CodeMirror 6, source/preview/split modes, search, keyboard editing, and download | Documents and previews are bounded by configured size limits |
 | Rendering | Sanitized Markdown, fenced code, syntax highlighting, Mermaid, KaTeX, and theme-aware output | Unsafe HTML is removed; rendering is not a general-purpose HTML host |
-| Reliability | Dirty-buffer protection, external-change detection, content versions, ETags, and conflict UI | Third-party clients may omit a write precondition and perform a blind update |
+| Reliability | Dirty-buffer protection, external-change detection, mandatory content versions or strong ETags, and conflict review | LocalFS supports one API writer |
 | Internationalization | Chinese, English, French, and Japanese UI; light/dark themes; responsive desktop/mobile layouts | Product documentation is maintained in English and Simplified Chinese |
 | AI chat | Versioned streaming events, conversation history, cancellation, current-document context, and attachments | Real provider availability depends on the account, region, balance, and network |
 | AI actions | 11 tools, write opt-in, per-resource authorization, exact one-time approvals, before-images, audit records, and single-operation rollback | There is no atomic whole-group rollback across multiple files |
@@ -175,6 +173,10 @@ The importer accepts `.md`, `.markdown`, and `.txt`, checks paths and name confl
 
 - Markdown bodies always remain on LocalFS, including when the PostgreSQL profile is enabled.
 - Writes use path validation, quotas, atomic replacement, content versions, and process-local resource locks.
+- Updating an existing document requires a concrete baseline. Send the last read JSON `version` as `expectedVersion`, or send the complete ETag from GET `/api/v1/documents/content` as `If-Match`. These values now identify different representations. JSON content-version conflicts return 409, failed HTTP conditions return 412, and missing write conditions return 428. Do not construct an ETag from the body version or obtain a fresh baseline immediately before overwriting an unreviewed draft. A successful PUT returns the next content version; fetch GET again for its representation ETag.
+- Move, rename and delete require the opaque `state` from GET `/api/v1/documents/state?path=...` captured before the user confirms the action. Move also requires `expectedTargetState`, obtained from GET `/api/v1/documents/state?path=...&mode=identity` when choosing the existing destination folder. Move automatically resolves name collisions. Refresh and review changed resources before retrying.
+- Upgrade external clients before switching the API image. Clients that previously constructed an ETag from the body version can switch to `expectedVersion`; blind updates now receive 428.
+- For the database profile, run the existing Alembic upgrade procedure to head (including revision 20260718_0004 for conversation revisions and durable approvals). Legacy pending proposals without a proven baseline require fresh review. Clients still using the deprecated partial-save endpoint must pass the conversation's `revision` as `expectedRevision`.
 - The supported topology is exactly one API writer. Do not add Uvicorn workers or API replicas merely because PostgreSQL is enabled.
 - The default `MARKINOTE_CONVERSATION_BACKEND=json` stores conversations and journals as JSON. The configured database URL is not opened in this profile.
 - `MARKINOTE_CONVERSATION_BACKEND=database` activates SQLAlchemy storage for conversations, operation journals, and agent-run journals. It may target SQLite for local work or PostgreSQL for the optional profile.
@@ -214,7 +216,10 @@ These models are called with thinking disabled to keep the current multi-step to
 - Messages, selected documents, attachments, and fetched-page summaries are sent to the chosen external provider. Do not submit content that the provider is not authorized to process.
 - Long-page summarization and optional automatic title generation make additional provider requests and may incur additional cost.
 - AI write access starts **off** for new and restored conversations.
-- Unselected resources require approval. After `web_search` or `fetch_url`, any mutation requires a new one-time approval for the exact tool name and canonical arguments, treating web content as untrusted instructions.
+- Conversation modes include **Auto**, **Ask only**, **Edit files**, and **Review first**. Ask-only messages stay read-only, while Review first can prepare an immutable proposal without enabling general write access. A separate reply-language preference can follow the question, follow the interface, or use a fixed language.
+- Pending edit tasks retain their original target across turns. Resume, approval, and rollback have independent state; new user messages carry stable server IDs and conversation revisions for history editing.
+- Attachments default to read-only reference material. Explicitly mark attachments editable to permit direct editing during an opted-in run. Out-of-scope resources and mutations involving external web results require an exact one-time proposal reviewed by the user. The server executes the stored proposal and rechecks its baseline; an approved action never grants general write access.
+- Proposals expire after 24 hours. Review their durable receipts in conversation history or GET `/api/v1/agent/conversations/{conversation_id}/approvals/{approval_id}`. A disconnected client can resolve the same proposal's state; uncertain recovery evidence is preserved. Users can choose current-turn-only context for independent tasks.
 - `fetch_url` rejects credentials in URLs, private/link-local destinations, unsafe redirect hops, and DNS/peer mismatches. `web_search` remains best-effort scraping of public search pages, not a guaranteed official search API.
 - Fake-provider tests verify protocol behavior only. They do not prove a real account, balance, region, model, or network path.
 
@@ -375,7 +380,7 @@ Bash:
 VITE_API_PROXY=http://127.0.0.1:8000 npm run dev --prefix apps/web
 ```
 
-The Web app defaults to <http://127.0.0.1:5173>. Swagger UI is at <http://127.0.0.1:8000/api/docs>, ReDoc at `/api/redoc`, and the raw contract at `/api/openapi.json`. The committed snapshot and generated TypeScript client live under `packages/api-client/`.
+The Web app defaults to <http://127.0.0.1:5173>. Swagger UI is at <http://127.0.0.1:8000/api/docs>, ReDoc at `/api/redoc`, and the raw contract at `/api/openapi.json`. The committed snapshot, generated TypeScript client and generated Agent event AsyncAPI contract live under `packages/api-client/`.
 
 ## ✅ Validation and evidence
 
@@ -545,17 +550,16 @@ Inspect exit codes, OOM events, read-only filesystem writes, UID 10001 volume pe
 
 ### High priority
 
-- **Conversation Saga retention is not fully unified.** Recovery records and snapshots under the backups volume are not yet completely counted by `MARKINOTE_BACKUP_MAX_BYTES`, so that value is not an absolute cap for every backup artifact. An unresolved Saga can retain a conversation before-image and currently has no automatic TTL. Monitor the volume and resolve recovery references promptly.
+- **Unresolved recovery requires operator review.** Saga snapshots and recovery material participate in backup capacity accounting. Unresolved records are retained for inspection. Review their metadata and integrity through the recovery endpoints before attempting manual recovery.
+  - `GET /api/v1/operations/recovery` lists recovery references and capacity.
+  - `GET /api/v1/operations/recovery/{recovery_id}` inspects recovery material integrity.
+  - `GET /api/v1/conversations/_diagnostics` reports conversation storage diagnostics.
 - **External acceptance evidence is pending.** Local fake-provider and contract tests cannot prove real DeepSeek/Kimi accounts, the first GitHub Actions/CodeQL/Trivy/SBOM run, published image digests, Docker Engine startup, a real PostgreSQL instance, or a target-environment restore.
 
 ### Product and API gaps
 
-- Trash list/restore endpoints exist, but the React UI does not expose them yet.
-- Sidebar search covers filenames and paths; body search is agent-only.
 - `web_search` scrapes public search pages on a best-effort basis.
-- Official Web saves use content versions, but a third-party client can omit the precondition.
-- Invalid or missing `conversationId` handling is not yet perfectly uniform across every path.
-- Some message, attachment, and context defaults are duplicated across contracts rather than generated from one schema.
+- External clients using old unconditional saves must migrate to the versioned write contract above.
 
 ### Operational boundaries
 

@@ -154,7 +154,7 @@ class JsonAgentRunJournal:
         *,
         error_code: str | None = None,
     ) -> bool:
-        if state not in {"completed", "failed", "cancelled"}:
+        if state not in {"completed", "failed", "cancelled", "waiting_approval", "waiting_input"}:
             raise ValueError("agent run terminal state is invalid")
         _validate_metadata(run_id=run_id, request_id=request_id, error_code=error_code)
         return self._update_running(
@@ -169,6 +169,28 @@ class JsonAgentRunJournal:
                 }
             ),
         )
+
+    def resolve_waiting(
+        self,
+        run_id: str,
+        request_id: str,
+        state: TerminalAgentRunState,
+        *,
+        error_code: str | None = None,
+    ) -> bool:
+        if state not in {"completed", "failed", "cancelled"}:
+            raise ValueError("resolved run requires a terminal outcome")
+        _validate_metadata(run_id=run_id, request_id=request_id, error_code=error_code)
+        with resource_lock(self.path):
+            records = self._read()
+            record = records.get(self._record_key(run_id, request_id))
+            if not isinstance(record, dict) or record.get("state") != "waiting_approval":
+                return False
+            now = _utc(self._now())
+            record.update(state=state, error_code=error_code, finished_at=now.isoformat(), updated_at=now.isoformat())
+            self._apply_retention(records, now)
+            atomic_write_json(self.path, records)
+            return True
 
     def inspect(self, run_id: str, request_id: str) -> AgentRunData | None:
         with resource_lock(self.path):
@@ -273,6 +295,8 @@ class JsonAgentRunJournal:
                 "completed",
                 "failed",
                 "cancelled",
+                "waiting_approval",
+                "waiting_input",
             }:
                 continue
             timestamp = cls._timestamp(record.get("finished_at")) or cls._timestamp(
@@ -408,7 +432,7 @@ class SqlAgentRunJournal:
         *,
         error_code: str | None = None,
     ) -> bool:
-        if state not in {"completed", "failed", "cancelled"}:
+        if state not in {"completed", "failed", "cancelled", "waiting_approval", "waiting_input"}:
             raise ValueError("agent run terminal state is invalid")
         _validate_metadata(run_id=run_id, request_id=request_id, error_code=error_code)
         now = _utc(self._now())
@@ -426,6 +450,31 @@ class SqlAgentRunJournal:
                     updated_at=now,
                     error_code=error_code,
                 )
+                .returning(AgentRunRecord.run_id)
+            )
+            return result.scalar_one_or_none() is not None
+
+    def resolve_waiting(
+        self,
+        run_id: str,
+        request_id: str,
+        state: TerminalAgentRunState,
+        *,
+        error_code: str | None = None,
+    ) -> bool:
+        if state not in {"completed", "failed", "cancelled"}:
+            raise ValueError("resolved run requires a terminal outcome")
+        _validate_metadata(run_id=run_id, request_id=request_id, error_code=error_code)
+        now = _utc(self._now())
+        with self.database.session() as session, session.begin():
+            result = session.execute(
+                update(AgentRunRecord)
+                .where(
+                    AgentRunRecord.run_id == run_id,
+                    AgentRunRecord.request_id == request_id,
+                    AgentRunRecord.state == "waiting_approval",
+                )
+                .values(state=state, error_code=error_code, finished_at=now, updated_at=now)
                 .returning(AgentRunRecord.run_id)
             )
             return result.scalar_one_or_none() is not None
@@ -492,7 +541,7 @@ class SqlAgentRunJournal:
             keys = session.execute(
                 select(AgentRunRecord.run_id, AgentRunRecord.request_id)
                 .where(
-                    AgentRunRecord.state.in_(("completed", "failed", "cancelled")),
+                    AgentRunRecord.state.in_(("completed", "failed", "cancelled", "waiting_approval", "waiting_input")),
                     AgentRunRecord.finished_at.is_not(None),
                     AgentRunRecord.finished_at < cutoff,
                 )

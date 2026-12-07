@@ -48,8 +48,6 @@ MarkiNote 将一个 Markdown 文件目录转化为可在浏览器中使用的写
 
 MarkiNote 已与 [FinanceMCP](https://github.com/guangxiangdebizi/FinanceMCP) 进行项目联动与融合，形成面向金融研究、AI 分析与知识沉淀场景的智能金融文档系统 **FinNote**。该项目已参加上海市大学生计算机应用能力大赛并获得二等奖。
 
-🌐 **在线体验：[https://finvestai.top/](https://finvestai.top/)**
-
 在 FinNote 的整体架构中，[FinanceMCP](https://github.com/guangxiangdebizi/FinanceMCP) 作为金融数据与工具服务层，基于 Node.js、Express 与 Model Context Protocol（MCP）SDK 构建，通过 19 个标准化 MCP 工具向 AI Agent 提供股票、基金、债券、宏观经济、财经新闻、技术指标以及多市场行情等金融数据能力。
 
 MarkiNote 则承担 **AI Agent 驱动的文档与知识管理应用层**：负责接收和组织用户的自然语言任务，将金融数据与大模型分析结果呈现在可编辑的 Markdown 工作区中，并进一步沉淀为可管理、可追踪、可复用的文档资产。
@@ -64,10 +62,10 @@ MarkiNote 则承担 **AI Agent 驱动的文档与知识管理应用层**：负�
 
 | 能力 | 已实现内容 | 当前边界 |
 |---|---|---|
-| 文档库 | 树形浏览、文件名/路径筛选、上传、创建、保存、移动、重命名和可恢复删除 | Web UI 暂不提供回收站列表与恢复入口；API 已提供 |
+| 文档库 | 树形浏览、文件名/路径与正文搜索、上传、创建、保存、移动、重命名、回收站列表与还原 | 搜索结果与文档大小受配置限制 |
 | 编辑器 | CodeMirror 6、源码/预览/分屏模式、搜索、键盘编辑和下载 | 文档与预览受配置的大小限制约束 |
 | 渲染 | 经过清理的 Markdown、围栏代码块、语法高亮、Mermaid、KaTeX 和主题感知输出 | 不安全 HTML 会被移除；渲染器不是通用 HTML 托管环境 |
-| 可靠性 | 未保存缓冲区保护、外部变更检测、内容版本、ETag 和冲突处理界面 | 第三方客户端可以省略写入前置条件并执行盲更新 |
+| 可靠性 | 未保存缓冲区保护、外部变更检测、强制正文版本或强 ETag、冲突审阅 | LocalFS 支持单个 API 写入者 |
 | 国际化 | 中文、英文、法文和日文 UI；浅色/深色主题；响应式桌面/移动布局 | 产品文档以英文和简体中文维护 |
 | AI 对话 | 版本化流式事件、会话历史、取消、当前文档上下文和附件 | 真实 Provider 可用性取决于账号、区域、余额和网络 |
 | AI 操作 | 11 个工具、主动开启写权限、按资源授权、精确一次性批准、操作前快照、审计记录和单操作回滚 | 不支持跨多个文件的原子整组回滚 |
@@ -175,6 +173,10 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\import-library
 
 - 即使启用了 PostgreSQL profile，Markdown 正文也始终保留在 LocalFS 上。
 - 写操作采用路径校验、配额、原子替换、内容版本和进程内资源锁。
+- 更新已有文档需要具体基线。将最后一次读取的 JSON `version` 作为 `expectedVersion` 提交，或将 GET `/api/v1/documents/content` 返回的完整 ETag 作为 `If-Match` 提交。这两个值对应不同的表示。正文版本冲突返回 409，HTTP 条件不成立返回 412，缺少写入条件返回 428。不要从正文版本拼装 ETag，也不要在覆盖未审阅的稿件前临时获取最新版本。PUT 成功后返回新的正文版本，下一次表示标签由 GET 获取。
+- 移动、重命名、删除需要 GET `/api/v1/documents/state?path=...` 返回的不透明 `state`，在用户确认动作前获取，提交时使用 `expectedState`。移动还需在选择已有目标目录时通过 GET `/api/v1/documents/state?path=...&mode=identity` 获取 `expectedTargetState`。名称冲突时自动取名。资源有变更时先刷新和审阅，再重新提交。
+- 切换 API 镜像之前请升级外部客户端。此前使用正文版本自行拼装 ETag 的调用方可改用 `expectedVersion`，无条件覆盖将返回 428。
+- database profile 升级前执行现有 Alembic 迁移流程至 head（包含会话修订号及审批持久化的 20260718_0004）。历史会话保持可读，无法证明原始基线的旧审批需重新审阅。仍使用已弃用的 partial 保存端点的客户端需携带详情返回的 `revision` 作为 `expectedRevision`。
 - 支持的拓扑严格限定为一个 API 写入者。不要因为启用了 PostgreSQL 就增加 Uvicorn worker 或 API 副本。
 - 默认的 `MARKINOTE_CONVERSATION_BACKEND=json` 将会话和日志存储为 JSON。在此 profile 中不会打开已配置的数据库 URL。
 - `MARKINOTE_CONVERSATION_BACKEND=database` 会为会话、操作日志和 Agent run 日志启用 SQLAlchemy 存储。它可以在本地开发中使用 SQLite，也可以使用可选 profile 中的 PostgreSQL。
@@ -214,7 +216,10 @@ Agent run 最多执行 8 轮工具、总计 24 次工具调用。Agent 文件工
 - 消息、选定文档、附件和已抓取页面的摘要会发送给选定的外部 Provider。不要提交 Provider 未获授权处理的内容。
 - 长网页摘要和可选的自动标题生成会发起额外 Provider 请求，并可能产生额外费用。
 - 新建和恢复的会话，其 AI 写权限初始均为**关闭**。
-- 未选中的资源需要批准。执行 `web_search` 或 `fetch_url` 后，任何变更都需要针对精确工具名称和规范化参数的新一次性批准，并将网页内容视为不可信指令。
+- 会话提供 **自动、只问答、修改文件、先审阅** 四种模式。只问答普通请求保持只读；先审阅无需开启通用写权限即可准备冻结提案。回复语言可跟随提问、跟随界面或固定选择。
+- 待处理编辑任务跨轮次保留原目标。恢复、批准和回滚各自独立管理状态；新消息带服务端稳定 ID 和会话修订号，保障历史编辑准确定位。
+- 附件默认作为只读参考资料。开启本轮写入后，可将指定附件明确标记为可编辑。范围外资源和使用外部网页结果的变更需要用户审阅具体的一次性提案。服务端执行已保存的提案并重新校验基线，批准不会扩大其他操作的写入范围。
+- 审批有效期为 24 小时。通过会话历史或 GET `/api/v1/agent/conversations/{conversation_id}/approvals/{approval_id}` 查询回执。断线后可按同一提案核对结果，需要恢复的操作保留记录。用户可选只使用本轮上下文，开始独立的本地任务。
 - `fetch_url` 会拒绝 URL 中的凭据、私有地址/链路本地地址、不安全的重定向跳转以及 DNS/对端不匹配。`web_search` 仍然只是对公开搜索页面的 best-effort 抓取，不是有保证的正式搜索 API。
 - Fake Provider 测试只验证协议行为，不能证明真实账号、余额、区域、模型或网络路径可用。
 
@@ -375,7 +380,7 @@ Bash：
 VITE_API_PROXY=http://127.0.0.1:8000 npm run dev --prefix apps/web
 ```
 
-Web 应用默认为 <http://127.0.0.1:5173>。Swagger UI 位于 <http://127.0.0.1:8000/api/docs>，ReDoc 位于 `/api/redoc`，原始契约位于 `/api/openapi.json`。已提交的快照和生成的 TypeScript 客户端位于 `packages/api-client/`。
+Web 应用默认为 <http://127.0.0.1:5173>。Swagger UI 位于 <http://127.0.0.1:8000/api/docs>，ReDoc 位于 `/api/redoc`，原始契约位于 `/api/openapi.json`。已提交的快照、生成的 TypeScript 客户端和 Agent 事件 AsyncAPI 契约位于 `packages/api-client/`。
 
 ## ✅ 验证与证据
 
@@ -545,17 +550,16 @@ python infra/ci/backup-restore-rehearsal.py --artifact-dir .artifacts/postgres-r
 
 ### 高优先级
 
-- **Conversation Saga 保留策略尚未完全统一。** backups 卷中的恢复记录和快照尚未全部计入 `MARKINOTE_BACKUP_MAX_BYTES`，因此该值并不是所有备份产物的绝对上限。未解决的 Saga 可能保留会话 before-image，并且当前没有自动 TTL。请监控该卷并及时处理 recovery reference。
+- **未解决的恢复需要运维审阅。** Saga 快照和恢复材料计入备份容量统计，未解决的记录保留供核对。人工恢复前可通过恢复查询端点查看元数据和完整性状态。
+  - `GET /api/v1/operations/recovery` 查看容量和恢复编号。
+  - `GET /api/v1/operations/recovery/{recovery_id}` 核对指定恢复材料的状态。
+  - `GET /api/v1/conversations/_diagnostics` 查看会话存储诊断摘要。
 - **外部验收证据仍待补充。** 本地 Fake Provider 与契约测试不能证明真实 DeepSeek/Kimi 账号、首次 GitHub Actions/CodeQL/Trivy/SBOM 运行、已发布镜像 digest、Docker Engine 启动、真实 PostgreSQL 实例或目标环境恢复。
 
 ### 产品与 API 缺口
 
-- 回收站列表/恢复端点已存在，但 React UI 尚未公开它们。
-- 侧栏搜索覆盖文件名和路径；正文搜索只对 Agent 开放。
 - `web_search` 以 best-effort 方式抓取公开搜索页面。
-- 官方 Web 保存会使用内容版本，但第三方客户端可以省略前置条件。
-- 对无效或缺失 `conversationId` 的处理尚未在所有路径上完全统一。
-- 部分消息、附件和上下文默认值在多个契约中重复定义，尚未从单一 schema 生成。
+- 曾使用无条件保存的外部客户端需要迁移到上述带版本的写入协议。
 
 ### 运维边界
 

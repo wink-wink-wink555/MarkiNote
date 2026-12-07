@@ -9,6 +9,7 @@ from fastapi import FastAPI
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.openapi.utils import get_openapi
 from starlette.middleware.trustedhost import TrustedHostMiddleware
+from starlette.types import Receive, Scope, Send
 
 from markinote_api.config import Settings, get_settings
 from markinote_api.modules.agent.ports import AgentRunJournal
@@ -41,6 +42,16 @@ from markinote_api.platform.logging import configure_logging
 from markinote_api.platform.middleware import install_middleware
 from markinote_api.platform.schemas import ApiRootResponse
 from markinote_api.platform.telemetry import configure_telemetry
+
+
+class RepresentationGZipMiddleware(GZipMiddleware):
+    """Keep document validators stable for the exact uncompressed JSON bytes."""
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http" and scope["path"].rstrip("/") == "/api/v1/documents/content":
+            await self.app(scope, receive, send)
+            return
+        await super().__call__(scope, receive, send)
 
 
 def create_application(settings: Settings | None = None) -> FastAPI:
@@ -165,7 +176,7 @@ def create_application(settings: Settings | None = None) -> FastAPI:
     install_exception_handlers(app)
     install_middleware(app, settings)
     app.state.telemetry_enabled = configure_telemetry(app, settings)
-    app.add_middleware(GZipMiddleware, minimum_size=1024)
+    app.add_middleware(RepresentationGZipMiddleware, minimum_size=1024)
     # Register this last so Starlette evaluates the Host header before all
     # application middleware and routers.
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=settings.trusted_hosts)

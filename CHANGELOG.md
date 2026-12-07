@@ -35,6 +35,10 @@ The repository uses semantic versioning for released API and container artifacts
 
 ### Changed
 
+- Existing-document saves require the original content version or a strong GET representation ETag. Conditional reads support 304; missing and stale HTTP preconditions return 428 and 412. Structural mutations require reviewed source state and moves also require reviewed destination identity. External clients must migrate before upgrading.
+- The Agent preserves the versions underlying contextual reads, pauses for missing user decisions, and persists exact one-time proposals with stable command receipts. Approval executes the stored action independently of provider availability.
+- Attachments distinguish reference and editable scope, the workspace preserves drafts during conflict review, and the library exposes trash restore and explicit body search.
+
 - The only application entry point is now NGINX + FastAPI + React, with the repository-root Compose model providing the default local experience.
 - Document mutations now use portable path validation, atomic writes, optimistic versions, quotas, trash retention, and explicit recovery semantics.
 - Browser access tokens and transient AI credentials are memory-only.

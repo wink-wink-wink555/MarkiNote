@@ -3,6 +3,8 @@ import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { App } from './App';
 import { renderApp } from '@/test/render';
+import { http, HttpResponse } from 'msw';
+import { server } from '@/test/mocks/server';
 
 function mockViewport(width: number) {
   return vi.spyOn(window, 'matchMedia').mockImplementation((query: string) => ({
@@ -30,7 +32,8 @@ describe('App', () => {
     expect(await screen.findByText('No matching files or folders')).toBeInTheDocument();
     await user.clear(search);
     await user.click(screen.getByText('Guide.md'));
-    expect(await screen.findByRole('heading', { name: 'Guide', level: 1 })).toBeInTheDocument();
+    // The preview is a lazy chunk; allow its first import as well as the API response.
+    expect(await screen.findByRole('heading', { name: 'Guide', level: 1 }, { timeout: 5_000 })).toBeInTheDocument();
     expect(screen.getByRole('heading', { name: 'Guide.md', level: 1 })).toBeInTheDocument();
   });
 
@@ -49,7 +52,7 @@ describe('App', () => {
   });
 
   it('keeps both side panels available together on docked layouts', async () => {
-    const media = mockViewport(1_100);
+    const media = mockViewport(1_280);
     const user = userEvent.setup();
     renderApp(<App />);
     expect(await screen.findByText('Guide.md')).toBeInTheDocument();
@@ -68,6 +71,42 @@ describe('App', () => {
     expect(libraryToggle).toHaveAttribute('aria-expanded', 'false');
     expect(aiToggle).toHaveAttribute('aria-expanded', 'true');
     expect(screen.queryByRole('complementary', { name: 'Library' })).not.toBeInTheDocument();
+    media.mockRestore();
+  });
+
+  it('does not let a delayed Agent move change the document selected after sending', async () => {
+    const media = mockViewport(1_280);
+    let markStarted = () => undefined as void;
+    let finishStream = () => undefined as void;
+    const started = new Promise<void>((resolve) => { markStarted = resolve; });
+    const gate = new Promise<void>((resolve) => { finishStream = resolve; });
+    server.use(http.post('http://localhost/api/v1/agent/chat', async ({ request }) => {
+      expect(await request.json()).toMatchObject({ context_file: 'Guide.md', context_version: 'v1' });
+      markStarted();
+      await gate;
+      const events = [
+        { type: 'conversation_id', data: { id: 'move-conversation' } },
+        { type: 'tool_call', data: { call_id: 'move-1', name: 'move_item', args: { source: 'Guide.md', target: 'docs' } } },
+        { type: 'tool_result', data: { call_id: 'move-1', name: 'move_item', args: { source: 'Guide.md', target: 'docs' }, result: 'Moved', status: 'succeeded', backup_info: { type: 'move_item', path: 'Guide.md', target: 'docs/Guide.md', operation_index: 0 }, backup_group_id: 'backup-1' } },
+        { type: 'token', data: { content: 'Move finished' } },
+        { type: 'done', data: { conversation_id: 'move-conversation', state: 'completed' } },
+      ];
+      return new HttpResponse(events.map((event, index) => `event: ${event.type}\ndata: ${JSON.stringify({ schemaVersion: 1, runId: 'move-run', sequence: index + 1, ...event })}\n\n`).join(''), { headers: { 'Content-Type': 'text/event-stream' } });
+    }));
+    const user = userEvent.setup();
+    renderApp(<App />);
+    await user.click(await screen.findByText('Guide.md'));
+    await screen.findByRole('heading', { name: 'Guide', level: 1 });
+    await user.click(screen.getByRole('button', { name: 'AI assistant' }));
+    await user.type(await screen.findByPlaceholderText(/Ask about docs/i), 'Move this file');
+    await user.click(screen.getByRole('button', { name: 'Send' }));
+    await started;
+    await user.click(screen.getByText('Other.md'));
+    await screen.findByRole('heading', { name: 'Other.md', level: 1 });
+    finishStream();
+    expect(await screen.findByText('Move finished')).toBeVisible();
+    expect(screen.getByRole('heading', { name: 'Other.md', level: 1 })).toBeVisible();
+    expect(screen.getAllByText('Other.md')[0]?.closest('.file-row')).toHaveClass('selected');
     media.mockRestore();
   });
 

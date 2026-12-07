@@ -3,7 +3,7 @@ import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 
 const webRoot = fileURLToPath(new URL('../', import.meta.url));
-const distRoot = path.join(webRoot, 'dist');
+const distRoot = process.argv[2] ? path.resolve(process.argv[2]) : path.join(webRoot, 'dist');
 const assetsRoot = path.join(distRoot, 'assets');
 const MAX_ENTRY_BYTES = 500 * 1024;
 const MAX_ASYNC_CHUNK_BYTES = 750 * 1024;

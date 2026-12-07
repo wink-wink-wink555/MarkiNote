@@ -6,7 +6,7 @@ import { useToast } from '@/shared/ui/Toast';
 import { editorApi, type UpdateStamp } from '../api/editorApi';
 
 export type ViewMode = 'preview' | 'source' | 'split';
-export interface ExternalConflict { source: 'external' | 'ai' | 'rollback'; diskSource: string; diskHtml: string; diskVersion: string }
+export interface ExternalConflict { source: 'external' | 'ai' | 'rollback'; baseSource: string; diskSource: string; diskHtml: string; diskVersion: string }
 export interface RecoverableDraft { path: string; source: string }
 export type ExternalRefreshResult = 'ignored' | 'unchanged' | 'updated' | 'conflict' | 'missing' | 'error';
 const LIVE_PREVIEW_LIMIT = 768 * 1024;
@@ -37,7 +37,18 @@ export function useDocumentWorkspace(path: string, { confirmDiscard = () => true
   const [saveError, setSaveError] = useState('');
   const [conflict, setConflict] = useState<ExternalConflict | null>(null);
   const [continuingLocal, setContinuingLocal] = useState(false);
+  const [missing, setMissing] = useState(false);
+  const missingRef = useRef(false);
+  const retainedDrafts = useRef<Map<string, RecoverableDraft>>(new Map());
+  const requestGeneration = useRef(0);
+  const refreshGeneration = useRef(0);
+  const loadingRef = useRef(false);
   const [recoverableDraft, setRecoverableDraft] = useState<RecoverableDraft | null>(null);
+  const rememberDraft = useCallback((draft: RecoverableDraft | null, draftPath: string) => {
+    if (draft) retainedDrafts.current.set(draftPath, draft);
+    else retainedDrafts.current.delete(draftPath);
+    setRecoverableDraft(draft);
+  }, []);
   const stamp = useRef<UpdateStamp | null>(null);
   const loadedPath = useRef('');
   const currentPath = useRef(path);
@@ -58,6 +69,10 @@ export function useDocumentWorkspace(path: string, { confirmDiscard = () => true
   const largeFile = useMemo(() => exceedsLivePreviewLimit(deferredSourceForSize), [deferredSourceForSize]);
 
   const applyDocument = useCallback((document: { raw_markdown: string; html: string; filename: string; version: string }) => {
+    latest.current = { ...latest.current, source: document.raw_markdown ?? '', persisted: document.raw_markdown ?? '', version: document.version };
+    conflictRef.current = null;
+    missingRef.current = false;
+    setMissing(false);
     setSource(document.raw_markdown ?? '');
     setPersisted(document.raw_markdown ?? '');
     setHtml(document.html ?? '');
@@ -85,19 +100,26 @@ export function useDocumentWorkspace(path: string, { confirmDiscard = () => true
 
   const load = useCallback(async (signal?: AbortSignal) => {
     const targetPath = path;
-    loadedPath.current = '';
+    const generation = ++requestGeneration.current;
+    const preserveBuffer = loadedPath.current === targetPath && Boolean(targetPath);
+    if (!preserveBuffer) loadedPath.current = '';
     if (!path) {
+      loadingRef.current = false;
       setSource(''); setPersisted(''); setHtml(''); setTitle(''); setVersion(''); setError('');
-      setLoadErrorPath('');
+      setLoadErrorPath(''); missingRef.current = false; setMissing(false);
       setSaveError(''); setConflict(null); setContinuingLocal(false); setRecoverableDraft(null);
       failedAutoSave.current = null;
       stamp.current = null;
       return null;
     }
-    setLoading(true); setError(''); setLoadErrorPath(''); stamp.current = null;
-    setSource(''); setPersisted(''); setHtml(''); setTitle(basename(targetPath)); setVersion('');
-    setSaveError(''); setConflict(null); setContinuingLocal(false);
-    failedAutoSave.current = null;
+    loadingRef.current = true;
+    setLoading(true); setError(''); setLoadErrorPath('');
+    if (!preserveBuffer) {
+      stamp.current = null;
+      setSource(''); setPersisted(''); setHtml(''); setTitle(basename(targetPath)); setVersion('');
+      setSaveError(''); setConflict(null); setContinuingLocal(false); missingRef.current = false; setMissing(false);
+      failedAutoSave.current = null;
+    }
     try {
       let initialStamp: UpdateStamp | null = null;
       try {
@@ -107,36 +129,42 @@ export function useDocumentWorkspace(path: string, { confirmDiscard = () => true
         // A watcher baseline is optional; the first successful poll reconciles the disk below.
       }
       const document = await editorApi.preview(targetPath, signal);
-      if (signal?.aborted || currentPath.current !== targetPath) return null;
+      if (signal?.aborted || currentPath.current !== targetPath || requestGeneration.current !== generation) return null;
+      // The preview is authoritative. If the stamp arrived before a concurrent
+      // update, the next poll still compares against this loaded version.
       stamp.current = initialStamp;
       loadedPath.current = targetPath;
+      const replaced = preserveBuffer && latest.current.source !== latest.current.persisted
+        ? { path: targetPath, source: latest.current.source } : null;
       applyDocument(document);
+      if (replaced && replaced.source !== document.raw_markdown) rememberDraft(replaced, targetPath);
       return document;
     }
     catch (caught) {
       if (
         !(caught instanceof DOMException && caught.name === 'AbortError')
         && currentPath.current === targetPath
+        && requestGeneration.current === generation
       ) {
         setError(errorMessage(caught));
         setLoadErrorPath(targetPath);
       }
     }
     finally {
-      if (!signal?.aborted && currentPath.current === targetPath) setLoading(false);
+      if (!signal?.aborted && currentPath.current === targetPath && requestGeneration.current === generation) {
+        loadingRef.current = false;
+        setLoading(false);
+      }
     }
     return null;
-  }, [applyDocument, path]);
+  }, [applyDocument, path, rememberDraft]);
 
   const reloadFromDisk = useCallback(async () => {
-    const localDraft = latest.current.source !== latest.current.persisted
-      ? { path: currentPath.current, source: latest.current.source }
-      : null;
-    if (localDraft && !confirmDiscard()) return false;
-    const loaded = await load();
-    if (!loaded) return false;
-    if (localDraft && localDraft.source !== loaded.raw_markdown) setRecoverableDraft(localDraft);
-    return true;
+    const targetPath = currentPath.current;
+    if (latest.current.source !== latest.current.persisted && !confirmDiscard()) return false;
+    if (saveInFlight.current) await saveInFlight.current;
+    if (targetPath !== currentPath.current) return false;
+    return Boolean(await load());
   }, [confirmDiscard, load]);
 
   const refreshPreview = useCallback(async () => {
@@ -152,7 +180,7 @@ export function useDocumentWorkspace(path: string, { confirmDiscard = () => true
   }, []);
 
   useEffect(() => {
-    setRecoverableDraft(null);
+    setRecoverableDraft(retainedDrafts.current.get(path) ?? null);
     setContinuingLocal(false);
   }, [path]);
 
@@ -175,18 +203,28 @@ export function useDocumentWorkspace(path: string, { confirmDiscard = () => true
     sourceName: ExternalConflict['source'] = 'external',
     targetPath = currentPath.current,
     signal?: AbortSignal,
+    duringSave = false,
   ): Promise<ExternalRefreshResult> => {
-    if (!targetPath || targetPath !== currentPath.current || signal?.aborted) return 'ignored';
+    if (!targetPath || targetPath !== currentPath.current || signal?.aborted || loadingRef.current || (!duringSave && saveInFlight.current)) return 'ignored';
+    const generation = requestGeneration.current;
+    const refreshId = ++refreshGeneration.current;
+    const initialVersion = latest.current.version;
     try {
       const disk = await editorApi.preview(targetPath, signal);
-      if (signal?.aborted || targetPath !== currentPath.current) return 'ignored';
-      if (disk.raw_markdown === latest.current.persisted) {
+      if (signal?.aborted || targetPath !== currentPath.current || requestGeneration.current !== generation || refreshGeneration.current !== refreshId
+        || latest.current.version !== initialVersion || (!duringSave && saveInFlight.current)) return 'ignored';
+      missingRef.current = false;
+      setMissing(false);
+      if (disk.version === latest.current.version) {
+        conflictRef.current = null;
         setConflict(null);
         setContinuingLocal(false);
         return 'unchanged';
       }
       if (latest.current.source !== latest.current.persisted) {
-        setConflict({ source: sourceName, diskSource: disk.raw_markdown, diskHtml: disk.html, diskVersion: disk.version });
+        const next = { source: sourceName, baseSource: latest.current.persisted, diskSource: disk.raw_markdown, diskHtml: disk.html, diskVersion: disk.version };
+        conflictRef.current = next;
+        setConflict(next);
         setContinuingLocal(false);
         return 'conflict';
       }
@@ -194,14 +232,21 @@ export function useDocumentWorkspace(path: string, { confirmDiscard = () => true
       return 'updated';
     } catch (caught) {
       if (
-        sourceName !== 'external'
-        && caught instanceof ApiError
+        caught instanceof ApiError
         && (caught.code === 'document_not_found' || caught.status === 404)
         && targetPath === currentPath.current
-      ) return 'missing';
+        && requestGeneration.current === generation
+        && refreshGeneration.current === refreshId
+      ) {
+        missingRef.current = true;
+        setMissing(true);
+        return 'missing';
+      }
       if (
         !(caught instanceof DOMException && caught.name === 'AbortError')
         && targetPath === currentPath.current
+        && requestGeneration.current === generation
+        && refreshGeneration.current === refreshId
       ) toast(errorMessage(caught), 'error');
       return caught instanceof DOMException && caught.name === 'AbortError'
         ? 'ignored'
@@ -234,9 +279,15 @@ export function useDocumentWorkspace(path: string, { confirmDiscard = () => true
         const next = await editorApi.updates(dirname(path), path, controller.signal);
         if (!active) return;
         const previous = stamp.current;
-        stamp.current = next;
-        if (!previous || (next.file_mtime && next.file_mtime !== previous.file_mtime)) {
-          await refreshExternal('external', path, controller.signal);
+        const observedVersion = conflictRef.current?.diskVersion ?? latest.current.version;
+        const requiresRefresh = !previous
+          || next.file_mtime !== previous.file_mtime
+          || (next.version !== undefined && next.version !== observedVersion);
+        if (requiresRefresh) {
+          const result = await refreshExternal('external', path, controller.signal);
+          if (result !== 'error' && result !== 'ignored') stamp.current = next;
+        } else {
+          stamp.current = next;
         }
       } catch { /* transient watcher errors should not interrupt editing */ }
       finally {
@@ -269,7 +320,7 @@ export function useDocumentWorkspace(path: string, { confirmDiscard = () => true
     if (!requested.path) {
       return Promise.resolve(true);
     }
-    if (loadedPath.current !== requested.path) {
+    if (loadedPath.current !== requested.path || loadingRef.current) {
       return Promise.resolve(false);
     }
     // A write may currently be persisting an older buffer. Even when the
@@ -281,6 +332,7 @@ export function useDocumentWorkspace(path: string, { confirmDiscard = () => true
       forceSaveQueued.current = forceSaveQueued.current || force;
       return saveInFlight.current;
     }
+    if (conflictRef.current || missingRef.current) return Promise.resolve(false);
     if (requested.source === requested.persisted) {
       return Promise.resolve(true);
     }
@@ -348,7 +400,9 @@ export function useDocumentWorkspace(path: string, { confirmDiscard = () => true
           }
         } catch (caught) {
           const message = errorMessage(caught);
-          const versionConflict = caught instanceof ApiError && caught.code === 'document_version_conflict';
+          const versionConflict = caught instanceof ApiError && (
+            caught.code === 'document_version_conflict' || caught.status === 412
+          );
           const failedSnapshotStillCurrent = latest.current.path === snapshot.path
             && latest.current.source === snapshot.source;
           if (failedSnapshotStillCurrent) {
@@ -363,7 +417,7 @@ export function useDocumentWorkspace(path: string, { confirmDiscard = () => true
           }
           if (failedSnapshotStillCurrent || versionConflict) toast(message, 'error');
           if (versionConflict && latest.current.path === snapshot.path) {
-            await refreshExternal('external', snapshot.path);
+            await refreshExternal('external', snapshot.path, undefined, true);
           }
           // A newer buffer explicitly queued while this request was pending
           // still gets one save attempt. The failed snapshot itself is not
@@ -397,12 +451,14 @@ export function useDocumentWorkspace(path: string, { confirmDiscard = () => true
     if (
       !path
       || conflict
+      || missing
+      || loading
       || loadedPath.current !== path
       || debouncedAutoSaveSource !== latest.current.source
       || debouncedAutoSaveSource === persisted
     ) return;
     void requestSave(false);
-  }, [conflict, debouncedAutoSaveSource, path, persisted, requestSave]);
+  }, [conflict, debouncedAutoSaveSource, loading, missing, path, persisted, requestSave]);
 
   useEffect(() => {
     const beforeUnload = (event: BeforeUnloadEvent) => {
@@ -427,12 +483,50 @@ export function useDocumentWorkspace(path: string, { confirmDiscard = () => true
     const localDraft = latest.current.source !== conflict.diskSource
       ? { path: currentPath.current, source: latest.current.source }
       : null;
-    if (localDraft) setRecoverableDraft(localDraft);
+    if (localDraft) rememberDraft(localDraft, currentPath.current);
     failedAutoSave.current = null;
+    latest.current = { ...latest.current, source: conflict.diskSource, persisted: conflict.diskSource, version: conflict.diskVersion };
+    conflictRef.current = null;
     setSource(conflict.diskSource); setPersisted(conflict.diskSource); setHtml(conflict.diskHtml); setVersion(conflict.diskVersion); setSaveError(''); setConflict(null);
     setContinuingLocal(false);
     return true;
-  }, [confirmDiscard, conflict]);
+  }, [confirmDiscard, conflict, rememberDraft]);
+
+  const saveReviewedDraft = useCallback(async () => {
+    const reviewed = conflict;
+    if (!reviewed || saveInFlight.current || conflictRef.current?.diskVersion !== reviewed.diskVersion) return false;
+    const local = latest.current.source;
+    // Deliberately submit the version the user has reviewed. A subsequent
+    // disk change must conflict again, and the edited buffer stays intact.
+    latest.current = { ...latest.current, persisted: reviewed.diskSource, version: reviewed.diskVersion };
+    conflictRef.current = null;
+    setPersisted(reviewed.diskSource);
+    setVersion(reviewed.diskVersion);
+    setConflict(null);
+    setContinuingLocal(false);
+    setSaveError('');
+    failedAutoSave.current = null;
+    if (local === reviewed.diskSource) setHtml(reviewed.diskHtml);
+    return requestSave(true);
+  }, [conflict, requestSave]);
+
+  const preserveDraftForMove = useCallback((destination: string, sourcePath = currentPath.current) => {
+    const current = latest.current;
+    const prior = retainedDrafts.current.get(sourcePath);
+    if (prior) {
+      retainedDrafts.current.delete(sourcePath);
+      retainedDrafts.current.set(destination, { path: destination, source: prior.source });
+    }
+    if (current.path === sourcePath && current.source !== current.persisted) retainedDrafts.current.set(destination, { path: destination, source: current.source });
+  }, []);
+
+  const currentSnapshot = useCallback(() => ({
+    path: currentPath.current,
+    version: latest.current.version,
+    ready: loadedPath.current === currentPath.current && !missingRef.current && !loadingRef.current,
+    conflicted: conflictRef.current !== null,
+    dirty: latest.current.source !== latest.current.persisted,
+  }), []);
 
   const recoverLocalDraft = useCallback(async () => {
     const draft = recoverableDraft;
@@ -443,7 +537,7 @@ export function useDocumentWorkspace(path: string, { confirmDiscard = () => true
       ? { path: currentPath.current, source: latest.current.source }
       : null;
     updateSource(draft.source);
-    setRecoverableDraft(replacedLocalDraft);
+    rememberDraft(replacedLocalDraft, currentPath.current);
     setError('');
 
     const recoveringPath = currentPath.current;
@@ -454,7 +548,7 @@ export function useDocumentWorkspace(path: string, { confirmDiscard = () => true
       if (currentPath.current === recoveringPath) setError(errorMessage(caught));
     }
     return true;
-  }, [recoverableDraft, updateSource]);
+  }, [recoverableDraft, rememberDraft, updateSource]);
 
   const keepLocal = useCallback(() => {
     if (conflict) setContinuingLocal(true);
@@ -464,6 +558,10 @@ export function useDocumentWorkspace(path: string, { confirmDiscard = () => true
   const loadFailed = Boolean(path) && !loading && !documentReady && loadErrorPath === path;
   return {
     source: documentReady ? source : '',
+    missing: documentReady && missing,
+    currentSnapshot,
+    preserveDraftForMove,
+    saveReviewedDraft,
     setSource: updateSource,
     html: documentReady ? html : '',
     title: path ? (documentReady ? title : basename(path)) : '',
@@ -477,7 +575,7 @@ export function useDocumentWorkspace(path: string, { confirmDiscard = () => true
     saveError: documentReady ? saveError : '',
     conflict: documentReady ? conflict : null,
     continuingLocal: documentReady ? continuingLocal : false,
-    recoverableDraft: documentReady && recoverableDraft?.path === path ? recoverableDraft : null,
+    recoverableDraft: recoverableDraft?.path === path ? recoverableDraft : null,
     largeFile: documentReady && largeFile,
     save, flushPendingSave, refreshPreview, reloadFromDisk, refreshExternal, keepLocal, loadDiskVersion, recoverLocalDraft,
   };

@@ -4,11 +4,28 @@ import { DEFAULT_EVENT_STREAM_LIMITS } from '@/shared/api/sse';
 import { server } from '@/test/mocks/server';
 import { aiApi } from './aiApi';
 
-const chatRequest = { message: 'hello', conversation_id: '', run_id: 'test-run', provider: 'deepseek', model: 'deepseek-v4-flash', api_key: 'memory-only', context_file: '', attached_files: [], language: 'en' as const, allow_write_tools: false };
+const chatRequest = { message: 'hello', conversation_id: '', run_id: 'test-run', provider: 'deepseek', model: 'deepseek-v4-flash', api_key: 'memory-only', context_file: '', attached_files: [], language: 'en' as const, allow_write_tools: false, fresh_context: false };
 const stream = (body: string) => new HttpResponse(body, { headers: { 'Content-Type': 'text/event-stream' } });
 const frame = (event: string, payload: unknown) => `event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`;
 
 describe('aiApi.chat', () => {
+  it('carries authoritative accepted message identity, revision and scope on both lifecycle events', async () => {
+    const scope = { requested_intent: 'auto', intent: 'ask', write_enabled: true, write_policy: 'read_only',
+      run_id: 'run-scope', fresh_context: false, editable_files: [], writable_directories: [], reply_language: 'zh-CN', language: 'en', intent_reason: 'global_no_write' };
+    const accepted = { message_id: 'message-1', message_kind: 'message', revision: 4, scope };
+    const done = { ...accepted, revision: 5 };
+    server.use(http.post('http://localhost/api/v1/agent/chat', () => stream(
+      frame('conversation_id', { schemaVersion: 1, runId: 'run-scope', sequence: 1, type: 'conversation_id', data: { id: 'conv', ...accepted } })
+      + frame('done', { schemaVersion: 1, runId: 'run-scope', sequence: 2, type: 'done', data: { conversation_id: 'conv', ...done } }),
+    )));
+    const events = [];
+    for await (const event of aiApi.chat(chatRequest, new AbortController().signal)) events.push(event);
+    expect(events).toMatchObject([{ data: accepted }, { data: done }]);
+    server.use(http.post('http://localhost/api/v1/agent/chat', () => stream(
+      frame('done', { schemaVersion: 1, runId: 'run-scope', sequence: 1, type: 'done', data: { conversation_id: 'conv', ...done, revision: 'bad' } }),
+    )));
+    await expect(aiApi.chat(chatRequest, new AbortController().signal).next()).rejects.toMatchObject({ code: 'stream_contract_error' });
+  });
   it('preserves the validated v1 SSE envelope and event order', async () => {
     const events = [];
     for await (const event of aiApi.chat(chatRequest, new AbortController().signal)) events.push(event);

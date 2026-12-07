@@ -1,9 +1,12 @@
 import { fireEvent, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { http, HttpResponse } from 'msw';
+import { server } from '@/test/mocks/server';
 import { describe, expect, it, vi } from 'vitest';
 import { renderApp } from '@/test/render';
 import type { ToolEntry } from '../model/types';
 import { ToolCard } from './ToolCard';
+import i18n from '@/shared/i18n';
 
 const baseEntry: ToolEntry = {
   kind: 'tool', id: 'tool-1', callId: 'call-1', name: 'write_file', args: { path: 'Guide.md' }, result: 'done', status: 'done', backupGroupId: 'group-1',
@@ -25,6 +28,52 @@ function approvalEntry(
 }
 
 describe('ToolCard', () => {
+  it.each([
+    ['en', 'Previously approved; the change has been rolled back.', 'The document version changed. Review the latest version.'],
+    ['zh-CN', '曾获批准，修改现已撤销。', '文档版本已变化。请基于最新版重新审阅。'],
+  ])('shows the current rollback or version-conflict result in %s', async (language, historicalApproval, versionConflict) => {
+    await i18n.changeLanguage(language);
+    const user = userEvent.setup();
+    const onRollback = vi.fn(() => Promise.resolve(true));
+    vi.spyOn(window, 'confirm').mockReturnValue(true);
+    const approved = { ...approvalEntry('approved'), backupInfo: { type: 'write_file', path: 'Guide.md', operation_index: 0 } };
+    const { rerender } = renderApp(<ToolCard entry={approved} onRollback={onRollback} onCheckApproval={vi.fn()} />);
+    expect(screen.getByRole('region', { name: i18n.t('appliedChange') })).toBeVisible();
+    await user.click(screen.getByRole('button', { expanded: false }));
+    await user.click(screen.getByRole('button', { name: i18n.t('toolRollback') }));
+    await waitFor(() => expect(screen.getByRole('region', { name: i18n.t('rolledBack') })).toBeVisible());
+    expect(screen.getByText(historicalApproval)).toBeVisible();
+    expect(screen.queryByText(i18n.t('approvalCommitted'))).toBeNull();
+    rerender(<ToolCard key="reloaded" entry={{ ...approved, status: 'rolled-back' }} onRollback={onRollback} />);
+    expect(screen.getByRole('region', { name: i18n.t('rolledBack') })).toBeVisible();
+    expect(screen.queryByRole('button', { name: i18n.t('toolApprovalApprove') })).toBeNull();
+    rerender(<ToolCard key="conflict" entry={{ ...baseEntry, status: 'waiting-input', code: 'document_version_conflict', result: '文档在审批期间已被用户编辑' }} onRollback={onRollback} />);
+    expect(screen.getByText(versionConflict)).toBeVisible();
+    expect(screen.queryByText('文档在审批期间已被用户编辑')).toBeNull();
+    await user.click(screen.getByRole('button', { expanded: false }));
+    await user.click(screen.getByText(i18n.t('originalReceipt')));
+    expect(screen.getByText('文档在审批期间已被用户编辑')).toBeVisible();
+  });
+  it('loads every frozen diff page only when requested', async () => {
+    const offsets: string[] = [];
+    server.use(http.get('http://localhost/api/v1/agent/conversations/example/approvals/approval-1/preview', ({ request }) => {
+      const offset = new URL(request.url).searchParams.get('offset')!;
+      offsets.push(offset);
+      return HttpResponse.json(offset === '0' ? { text: '开头', next_offset: 2, total: 4 } : { text: '末行', next_offset: null, total: 4 });
+    }));
+    const entry = approvalEntry('pending');
+    Object.assign(entry.approval!, { preview: '开头\\n[…]', preview_length: 4, preview_truncated: true });
+    const user = userEvent.setup();
+    renderApp(<ToolCard entry={entry} conversationId="example" onRollback={vi.fn()} />);
+    await user.click(screen.getByText('Review proposed changes', { selector: 'summary' }));
+    expect(offsets).toHaveLength(0);
+    await user.click(screen.getByRole('button', { name: 'Read full diff' }));
+    await user.click(await screen.findByRole('button', { name: 'Load next part' }));
+    expect(await screen.findByText('开头末行')).toBeVisible();
+    expect(offsets).toEqual(['0', '2']);
+    expect(screen.queryByRole('button', { name: 'Load next part' })).toBeNull();
+  });
+
   it('only exposes rollback for a tool result with concrete backup metadata', async () => {
     const user = userEvent.setup();
     const onRollback = vi.fn(() => Promise.resolve(true));
@@ -38,9 +87,9 @@ describe('ToolCard', () => {
 
     rerender(<ToolCard key="with-backup" entry={{ ...baseEntry, backupInfo: { type: 'file', path: 'Guide.md', operation_index: 3 } }} onRollback={onRollback} />);
     await user.click(screen.getByRole('button', { expanded: false }));
-    vi.spyOn(window, 'confirm').mockReturnValue(false);
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false);
     await user.click(screen.getByRole('button', { name: /roll back operation/i }));
-    expect(window.confirm).toHaveBeenCalledOnce();
+    expect(confirm).toHaveBeenCalledOnce();
     expect(onRollback).not.toHaveBeenCalled();
   });
 
@@ -56,7 +105,7 @@ describe('ToolCard', () => {
     const approval = screen.getByRole('region', { name: 'Confirm editing scope' });
     expect(approval).toHaveTextContent('The AI used external web content');
     expect(approval).toHaveTextContent('confirm this write operation');
-    expect(approval).not.toHaveTextContent('not the current document or an attachment');
+    expect(approval).not.toHaveTextContent('outside the writable scope selected for this turn');
   });
 
   it('prevents duplicate rollback requests and permanently locks a successful rollback', async () => {
@@ -96,7 +145,7 @@ describe('ToolCard', () => {
     );
 
     const approval = screen.getByRole('region', { name: 'Confirm editing scope' });
-    expect(approval).toHaveTextContent('This file is not the current document or an attachment');
+    expect(approval).toHaveTextContent('outside the writable scope selected for this turn');
     expect(screen.getByText('Archive/设计资料/Guide.md')).toBeVisible();
 
     const allow = screen.getByRole('button', { name: 'Allow and edit' });

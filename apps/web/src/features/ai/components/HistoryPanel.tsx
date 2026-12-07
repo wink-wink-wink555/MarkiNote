@@ -9,7 +9,9 @@ import { useToast } from '@/shared/ui/Toast';
 import { aiApi } from '../api/aiApi';
 
 interface Props {
-  onBack: () => void;
+  onBack?: () => void;
+  busy?: boolean;
+  loadingSelection?: boolean;
   onLoad: (id: string) => void;
   activeId: string;
   onDeletedActive: () => void;
@@ -20,7 +22,7 @@ interface RenameTarget {
   title: string;
 }
 
-export function HistoryPanel({ onBack, onLoad, activeId, onDeletedActive }: Props) {
+export function HistoryPanel({ onBack, onLoad, activeId, onDeletedActive, busy = false, loadingSelection = false }: Props) {
   const { t } = useTranslation();
   const toast = useToast();
   const queryClient = useQueryClient();
@@ -53,13 +55,14 @@ export function HistoryPanel({ onBack, onLoad, activeId, onDeletedActive }: Prop
 
   return <>
     <div id="ai-history-panel" className="history-panel">
-      <header>
+      {onBack && <header>
         <button type="button" className="icon-button" onClick={onBack} aria-label={t('back')}>
           <ArrowLeft size={18} aria-hidden="true" />
         </button>
         <h3>{t('history')}</h3>
-      </header>
-      <div className="history-list" role="list" aria-busy={list.isLoading}>
+      </header>}
+      {busy && <p className="history-busy" role="status">{t('historyBusy')}</p>}
+      <div className="history-list" role="list" aria-busy={list.isLoading || loadingSelection}>
         {list.isLoading && <div className="sidebar-state" role="status">{t('loading')}</div>}
         {list.isError && <div className="sidebar-state error" role="alert">
           <span>{errorMessage(list.error)}</span>
@@ -77,16 +80,18 @@ export function HistoryPanel({ onBack, onLoad, activeId, onDeletedActive }: Prop
           <button
             type="button"
             className="history-main"
+            disabled={busy || loadingSelection}
             aria-current={conversation.id === activeId ? 'true' : undefined}
             onClick={() => onLoad(conversation.id)}
           >
             <strong>{conversation.title}</strong>
-            <small>{formatTime(conversation.updated_at)} · {t('messagesCount', { count: conversation.message_count })}</small>
+            <small>{formatTime(conversation.updated_at)} · {t('messagesCount', { count: conversation.message_count })}{Boolean(conversation.pending_count) && ` · ${t('pendingWork', { count: conversation.pending_count })}`}</small>
           </button>
           <div className="ai-header-actions ai-row-actions">
             <button
               type="button"
               className="icon-button"
+              disabled={busy && conversation.id === activeId}
               aria-label={t('renameConversation')}
               onClick={() => {
                 rename.reset();
@@ -100,7 +105,7 @@ export function HistoryPanel({ onBack, onLoad, activeId, onDeletedActive }: Prop
               type="button"
               className="icon-button danger"
               aria-label={t('deleteConversation')}
-              disabled={remove.isPending}
+              disabled={remove.isPending || (busy && conversation.id === activeId)}
               onClick={() => {
                 if (window.confirm(t('deleteConversationConfirm'))) remove.mutate(conversation.id);
               }}
