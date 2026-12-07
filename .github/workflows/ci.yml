@@ -527,6 +527,11 @@ jobs:
       - name: Validate local Compose model
         run: docker compose -f infra/compose.yaml config --quiet
 
+      - name: Validate observability profile configuration
+        run: |
+          docker compose -f infra/compose.yaml --profile observability run --rm --no-deps otel-collector validate --config=/etc/otelcol-contrib/config.yaml
+          docker compose -f infra/compose.yaml --profile observability run --rm --no-deps --entrypoint /bin/promtool prometheus check config /etc/prometheus/prometheus.yaml
+
       - name: Prove Docker build context excludes nested secrets and runtime data
         run: python3 infra/ci/docker-context-secrets-smoke.py
 
