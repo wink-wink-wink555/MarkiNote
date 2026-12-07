@@ -54,7 +54,18 @@ MarkiNote serves as the **AI Agent-powered document and knowledge management app
 
 In the FinNote use case, the two systems collaborate through an HTTP / MCP service workflow:
 
-**Natural-language request → AI Agent task understanding → FinanceMCP tool invocation → Financial data retrieval → AI-assisted analysis → Markdown document generation and preservation → Continuous editing and knowledge management**
+```mermaid
+flowchart TD
+    Request(["Natural-language request"])
+    Understand["AI Agent task understanding"]
+    Invoke["FinanceMCP tool invocation"]
+    Retrieve["Financial data retrieval"]
+    Analyze["AI-assisted analysis"]
+    Document["Markdown document generation and preservation"]
+    Manage(["Continuous editing and knowledge management"])
+
+    Request --> Understand --> Invoke --> Retrieve --> Analyze --> Document --> Manage
+```
 
 As a result, MarkiNote can be used not only as a general-purpose self-hosted Markdown workspace and AI Agent document operating system, but also as the intelligent research workspace of FinNote, connecting real-time financial data, AI analysis, and long-term document asset management within a unified workflow.
 
@@ -383,6 +394,8 @@ VITE_API_PROXY=http://127.0.0.1:8000 npm run dev --prefix apps/web
 The Web app defaults to <http://127.0.0.1:5173>. Swagger UI is at <http://127.0.0.1:8000/api/docs>, ReDoc at `/api/redoc`, and the raw contract at `/api/openapi.json`. The committed snapshot, generated TypeScript client and generated Agent event AsyncAPI contract live under `packages/api-client/`.
 
 ## ✅ Validation and evidence
+
+Dependabot updates are eligible for [restricted automatic merging](.github/DEPENDABOT_AUTOMERGE.md) only after the required CI and CodeQL checks pass. Human-authored PRs are excluded.
 
 Run the public quality gates from the repository root:
 
