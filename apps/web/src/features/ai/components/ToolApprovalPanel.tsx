@@ -142,8 +142,8 @@ export const ToolApprovalPanel = memo(function ToolApprovalPanel({
         </p>
       )}
       {!rolledBack && (status === 'checking' || status === 'processing') && <div className="tool-approval-feedback" role="status"><span>{t('approvalChecking')}</span><button type="button" className="button" disabled={disabled} onClick={() => void onCheck?.(entry)}>{t('approvalCheckStatus')}</button></div>}
-      
-      
+
+
 
       {(awaitingDecision || isSubmitting) && (
         <div className="tool-approval-actions">
