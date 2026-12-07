@@ -29,7 +29,7 @@
     "@markinote/api-client": "file:../../packages/api-client",
     "@tanstack/react-query": "^5.81.2",
     "codemirror": "^6.0.2",
-    "dompurify": "^3.2.6",
+    "dompurify": "^3.5.0",
     "i18next": "^25.2.1",
     "katex": "^0.16.22",
     "lucide-react": "^0.522.0",
@@ -60,7 +60,7 @@
     "msw": "^2.10.2",
     "typescript": "~5.8.3",
     "typescript-eslint": "^8.34.1",
-    "vite": "^6.3.5",
+    "vite": "^6.4.5",
     "vitest": "^5.0.3"
   }
 }
