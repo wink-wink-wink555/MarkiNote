@@ -48,7 +48,6 @@ MarkiNote 将一个 Markdown 文件目录转化为可在浏览器中使用的写
 
 MarkiNote 已与 [FinanceMCP](https://github.com/guangxiangdebizi/FinanceMCP) 进行项目联动与融合，形成面向金融研究、AI 分析与知识沉淀场景的智能金融文档系统 **FinNote**。该项目已参加上海市大学生计算机应用能力大赛并获得二等奖。
 
-
 在 FinNote 的整体架构中，[FinanceMCP](https://github.com/guangxiangdebizi/FinanceMCP) 作为金融数据与工具服务层，基于 Node.js、Express 与 Model Context Protocol（MCP）SDK 构建，通过 19 个标准化 MCP 工具向 AI Agent 提供股票、基金、债券、宏观经济、财经新闻、技术指标以及多市场行情等金融数据能力。
 
 MarkiNote 则承担 **AI Agent 驱动的文档与知识管理应用层**：负责接收和组织用户的自然语言任务，将金融数据与大模型分析结果呈现在可编辑的 Markdown 工作区中，并进一步沉淀为可管理、可追踪、可复用的文档资产。
