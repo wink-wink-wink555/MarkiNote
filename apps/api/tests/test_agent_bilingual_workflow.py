@@ -7,7 +7,14 @@ import pytest
 
 from markinote_api.modules.agent.schemas import ChatRequest
 from markinote_api.modules.agent.tools import MUTATING_TOOLS, get_system_prompt
-from markinote_api.modules.agent.workflow import EditTurn, classify_intent, resolve_reply_language
+from markinote_api.modules.agent.workflow import (
+    EditTurn,
+    _folder_names,
+    _path_names,
+    classify_intent,
+    instruction_text,
+    resolve_reply_language,
+)
 
 from .test_agent_task_resume import propose, scripted, tasks, workspace  # noqa: F401
 from .test_agent_workflow_contract import _chat, _conversation, _results, _state
@@ -77,6 +84,36 @@ def test_bilingual_intent_and_permission_matrix(expected, zh, en, language, requ
 ])
 def test_reply_language_selection(message, ui, preference, expected):
     assert resolve_reply_language(ChatRequest(message=message, language=ui, reply_language=preference)) == expected
+
+
+@pytest.mark.parametrize("message,expected", [
+    ("Explain “Edit the title” and don't change it.", "Explain   and don't change it."),
+    ("请解释「修改文档」和『新建文件』。", "请解释 和 。"),
+    ("Example: ```md\nEdit the file.\n``` Please explain.", "Example:   Please explain."),
+    ('Explain this "unfinished example', 'Explain this "unfinished example'),
+    ("Explain 'edit' in the note.", "Explain   in the note."),
+])
+def test_instruction_quoted_text_is_not_a_command(message, expected):
+    assert instruction_text(message) == expected
+
+
+@pytest.mark.parametrize("message,expected", [
+    ("Edit `daily notes.md` and A.txt.", ["daily notes.md", "A.txt"]),
+    ("参考 A.md，修改「工作笔记.markdown」", ["A.md", "工作笔记.markdown"]),
+    ("Update notes.md? Add section B.MD.", ["notes.md", "B.MD"]),
+    ("Explain notes.md.backup.", []),
+])
+def test_file_name_scanner_preserves_document_boundaries(message, expected):
+    assert [name for name, _, _ in _path_names(message)] == expected
+
+
+@pytest.mark.parametrize("message,expected", [
+    ("Move A.md to folder `my archive`", ["my archive"]),
+    ("删除目录「归档」", ["归档"]),
+    ("Create directory notes/weekly", ["notes/weekly"]),
+])
+def test_folder_name_scanner_preserves_quoted_and_plain_paths(message, expected):
+    assert list(_folder_names(message)) == expected
 
 
 @pytest.mark.parametrize("language,message", [

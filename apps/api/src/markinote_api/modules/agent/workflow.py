@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import re
 import uuid
+from bisect import bisect_right
+from collections.abc import Iterator
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import PurePosixPath
@@ -17,9 +19,8 @@ from markinote_api.platform.paths import PathValidationError, normalize_relative
 _CONTINUE = re.compile(r"(?:继续(?:此任务|修改|执行)?|同意|确认|continue|resume|proceed|yes|continuer|reprendre|続けて|再開)[。.!！ ]*", re.I)
 # Classify the instruction, not quoted titles, snippets, or example text.
 # Single quotes inside a word (e.g. don't) are ordinary apostrophes.
-_QUOTED = re.compile(
-    r'```[\s\S]*?```|`[^`\n]*`|「[^」]*」|『[^』]*』|“[^”]*”|‘[^’]*’|"[^"\n]*"|(?<!\w)\x27[^\x27\n]*\x27(?!\w)',
-)
+_QUOTE_END = {"`": "`", "「": "」", "『": "』", "“": "”", "‘": "’", '"': '"', "'": "'"}
+_WORD = re.compile(r"\w")
 _CLAUSE = re.compile(
     r"[，,。.!！？?；;：:\n]+|(?:然后|接着|随后|但是|不过)|"
     r"\b(?:then|after that|but|however)\b|\band\s+(?=(?:do not|don't|never)\b)",
@@ -74,10 +75,20 @@ _REVIEW = re.compile(
     r"before (?:applying|writing|editing)|for (?:my )?review|wait for (?:my )?approval|pour validation|承認してから",
     re.I,
 )
-_PATH = re.compile(r"""[`「『“"']([^`」』”"'\n]+?\.(?:md|markdown|txt))[`」』”"']|([^\s,`「」『』“”"'，。、《》：:;；()（）]+?\.(?:markdown|md|txt))(?=$|\.(?=$|\s|[?!,;])|[^a-zA-Z0-9_.-])""", re.I)
+_PATH_OPEN = "`「『“\"'"
+_PATH_CLOSE = "`」』”\"'"
+_PATH_STOP = re.compile(r"""[`」』”"'\n]""")
+_PATH_TOKEN = re.compile(r"""[^\s,`「」『』“”"'，。、《》：:;；()（）]+""")
+_PATH_SUFFIX = re.compile(r"\.(?:markdown|md|txt)(?=$|\.(?=$|\s|[?!,;])|[^a-zA-Z0-9_.-])", re.I)
+_FILE_END = (".md", ".markdown", ".txt")
 
 
-_FOLDER = re.compile(r"""(?:目录|文件夹|\b(?:folder|directory|dossier)\b|フォルダー)\s*(?:[`「“"]([^`」”"\n]+)[`」”"]|([\w./-]+))""", re.I)
+_FOLDER = re.compile(r"(?:目录|文件夹|\b(?:folder|directory|dossier)\b|フォルダー)", re.I)
+_SPACE = re.compile(r"\s*")
+_FOLDER_TOKEN = re.compile(r"[\w./-]+")
+_FOLDER_OPEN = "`「“\""
+_FOLDER_CLOSE = "`」”\""
+_FOLDER_STOP = re.compile(r"""[`」”"\n]""")
 
 
 def continuing(message: str) -> bool:
@@ -85,7 +96,90 @@ def continuing(message: str) -> bool:
 
 
 def instruction_text(message: str) -> str:
-    return _QUOTED.sub(" ", message)
+    # Index delimiter positions once instead of rescanning the same suffix for
+    # each possible opening quote. Preserve unmatched text and apostrophes.
+    positions: dict[str, list[int]] = {key: [] for key in set(_QUOTE_END.values()) | {"\n", "```"}}
+    for index, char in enumerate(message):
+        if char in positions:
+            positions[char].append(index)
+        if char == "`" and message.startswith("```", index):
+            positions["```"].append(index)
+    parts: list[str] = []
+    index = start = 0
+    while index < len(message):
+        char = message[index]
+        end = -1
+        if char == "`" and message.startswith("```", index):
+            close = _next_position(positions["```"], index + 2)
+            if close is not None:
+                end = close + 3
+        if end < 0 and char in _QUOTE_END:
+            close = _next_position(positions[_QUOTE_END[char]], index)
+            newline = _next_position(positions["\n"], index) if char in "`\"'" else None
+            if close is not None and (newline is None or close < newline):
+                previous_word = index > 0 and _WORD.fullmatch(message[index - 1])
+                next_word = close + 1 < len(message) and _WORD.fullmatch(message[close + 1])
+                if char != "'" or (not previous_word and not next_word):
+                    end = close + 1
+        if end < 0:
+            index += 1
+            continue
+        parts.extend((message[start:index], " "))
+        index = start = end
+    parts.append(message[start:])
+    return "".join(parts)
+
+
+def _next_position(positions: list[int], index: int) -> int | None:
+    following = bisect_right(positions, index)
+    return positions[following] if following < len(positions) else None
+
+
+def _path_names(message: str) -> Iterator[tuple[str, bool, int]]:
+    """Recognize named files with bounded work per character or delimiter."""
+    stops = [match.start() for match in _PATH_STOP.finditer(message)]
+    index = 0
+    while index < len(message):
+        if message[index] in _PATH_OPEN:
+            close = _next_position(stops, index)
+            if close is not None and message[close] in _PATH_CLOSE and close > index + 1:
+                tail = message[max(index + 1, close - 9):close].lower()
+                if any(tail.endswith(extension) and close - index - 1 > len(extension) for extension in _FILE_END):
+                    yield message[index + 1:close], True, index
+                    index = close + 1
+                    continue
+        token = _PATH_TOKEN.match(message, index)
+        if token is None:
+            index += 1
+            continue
+        start = index
+        for suffix in _PATH_SUFFIX.finditer(message, index, token.end()):
+            if suffix.start() > start:
+                yield message[start:suffix.end()], False, start
+                start = suffix.end()
+        index = token.end()
+
+
+def _folder_names(message: str) -> Iterator[str]:
+    stops = [match.start() for match in _FOLDER_STOP.finditer(message)]
+    consumed = 0
+    for prefix in _FOLDER.finditer(message):
+        if prefix.start() < consumed:
+            continue
+        space = _SPACE.match(message, prefix.end())
+        index = space.end() if space else prefix.end()
+        if index >= len(message):
+            continue
+        if message[index] in _FOLDER_OPEN:
+            close = _next_position(stops, index)
+            if close is not None and message[close] in _FOLDER_CLOSE and close > index + 1:
+                yield message[index + 1:close]
+                consumed = close + 1
+        else:
+            token = _FOLDER_TOKEN.match(message, index)
+            if token:
+                yield token.group()
+                consumed = token.end()
 
 
 def classify_intent(request: ChatRequest) -> tuple[Intent, str]:
@@ -163,9 +257,9 @@ def new_task(request: ChatRequest, mode: str, documents: DocumentService) -> dic
     explicit = False
     references: set[str] = set()
     unresolved = False
-    for match in _PATH.finditer(request.message):
-        raw = (match.group(1) or match.group(2)).strip()
-        if not match.group(1) and raw not in known:
+    for path, quoted, start in _path_names(request.message):
+        raw = path.strip()
+        if not quoted and raw not in known:
             raw = re.sub(r"^(?:(?:请|把|将|并|帮我|读取|修改|编辑|更新|删除|创建|新建|参考|参照|依据|根据|附件|文件)+)", "", raw) or raw
         try:
             name = normalize_relative_path(raw, allow_empty=False)
@@ -174,8 +268,8 @@ def new_task(request: ChatRequest, mode: str, documents: DocumentService) -> dic
             ambiguous = True
             continue
         # A file introduced solely as reference material must never become the edit target.
-        prefix = request.message[:match.start()]
-        token = match.group(2) or ""
+        prefix = request.message[:start]
+        token = "" if quoted else path
         is_reference = bool(re.search(r"(?:参考|参照|依据|根据|参考资料|using|based on|refer to|use)\s*[「‘`\"]?$", prefix, re.I)
                             or re.match(r"^(?:请)?(?:参考|参照|依据|根据)", token))
         if not is_reference:
@@ -193,8 +287,8 @@ def new_task(request: ChatRequest, mode: str, documents: DocumentService) -> dic
         else:
             ambiguous |= len(matches) > 1
             targets.extend(matches or [name])
-    for match in _FOLDER.finditer(request.message):
-        raw = (match.group(1) or match.group(2)).rstrip("/")
+    for folder_name in _folder_names(request.message):
+        raw = folder_name.rstrip("/")
         if not raw or raw.lower() in {"to", "in", "and", "from"}:
             continue
         try:
