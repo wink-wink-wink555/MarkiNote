@@ -32,7 +32,8 @@ describe('App', () => {
     expect(await screen.findByText('No matching files or folders')).toBeInTheDocument();
     await user.clear(search);
     await user.click(screen.getByText('Guide.md'));
-    expect(await screen.findByRole('heading', { name: 'Guide', level: 1 })).toBeInTheDocument();
+    // The preview is a lazy chunk; allow its first import as well as the API response.
+    expect(await screen.findByRole('heading', { name: 'Guide', level: 1 }, { timeout: 5_000 })).toBeInTheDocument();
     expect(screen.getByRole('heading', { name: 'Guide.md', level: 1 })).toBeInTheDocument();
   });
 

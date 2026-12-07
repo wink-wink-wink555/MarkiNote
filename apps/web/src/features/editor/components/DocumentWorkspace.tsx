@@ -4,10 +4,10 @@ import { useTranslation } from 'react-i18next';
 import { DropdownMenu } from '@/shared/ui/DropdownMenu';
 import { ResizeHandle } from '@/shared/ui/ResizeHandle';
 import { downloadMarkdown } from '../model/downloadMarkdown';
-import { PreviewPane } from './PreviewPane';
 import type { ReturnTypeOfWorkspace } from './types';
 
 const CodeEditor = lazy(() => import('./CodeEditor'));
+const PreviewPane = lazy(async () => ({ default: (await import('./PreviewPane')).PreviewPane }));
 
 interface Props {
   workspace: ReturnTypeOfWorkspace;
@@ -171,12 +171,12 @@ export function DocumentWorkspace({ workspace, dark, editorLineWrap = true, spli
         const availableSize = stackedSplit ? bounds?.height ?? 0 : bounds?.width ?? 0;
         if (availableSize > 0) onSplitRatioChange(Math.min(0.8, Math.max(0.2, splitRatio + delta / availableSize)));
       }} />}
-      {workspace.mode !== 'source' && <div className="preview-pane content-visibility-auto"><PreviewPane html={workspace.html} dark={dark} onFindInSource={(text) => {
+      {workspace.mode !== 'source' && <div className="preview-pane content-visibility-auto"><Suspense fallback={<div className="workspace-loading" role="status" aria-label={t('loading')}>{t('loading')}</div>}><PreviewPane html={workspace.html} dark={dark} onFindInSource={(text) => {
         setFindError('');
         revealSequence.current += 1;
         setRevealRequest({ id: revealSequence.current, text });
         if (workspace.mode === 'preview') workspace.setMode('source');
-      }} /></div>}
+      }} /></Suspense></div>}
     </div>}
     <footer className="document-status"><span>{t('characterCount', { count: workspace.source.length.toLocaleString(i18n.resolvedLanguage ?? i18n.language) })}</span><span>{t('autoSaveHint', { defaultValue: 'Autosave is on · Ctrl/⌘+S saves now' })}</span></footer>
   </section>;
