@@ -9,6 +9,8 @@ from markinote_api.modules.agent.provider import (
 )
 from markinote_api.modules.agent.schemas import ChatRequest
 
+from .test_platform_api import build_client
+
 
 class _ContextResponse:
     def __init__(self, *, status_code=200, payload=None, lines=None):
@@ -85,6 +87,68 @@ def test_key_validation_requires_a_reviewed_model_intersection():
         return_value=response,
     ):
         assert validate_api_key("deepseek", "transient-provider-key") == (True, "连接成功")
+
+
+@pytest.mark.parametrize(
+    ("status", "code"),
+    [
+        (400, "provider_invalid_request"),
+        (401, "provider_authentication_failed"),
+        (402, "provider_insufficient_balance"),
+        (403, "provider_access_denied"),
+        (404, "provider_model_unavailable"),
+        (413, "provider_request_too_large"),
+        (429, "provider_rate_limited"),
+        (503, "provider_unavailable"),
+    ],
+)
+def test_http_failures_produce_reviewed_error_codes(status, code):
+    response = _ContextResponse(status_code=status)
+    with mock.patch(
+        "markinote_api.modules.agent.provider.requests.post", return_value=response,
+    ):
+        assert list(stream_chat_completion([], [], "test-key", "deepseek", "deepseek-v4-flash")) == [
+            {"type": "error", "code": code},
+        ]
+
+
+def test_insufficient_balance_is_localized_and_terminal():
+    client, temp = build_client()
+    try:
+        with mock.patch(
+            "markinote_api.modules.agent.provider.requests.post",
+            return_value=_ContextResponse(status_code=402),
+        ):
+            result = client.post("/api/v1/agent/chat", json={
+                "message": "Hello", "provider": "deepseek", "model": "deepseek-v4-flash",
+                "api_key": "synthetic-test-key", "language": "zh-CN",
+            })
+        assert result.status_code == 200
+        assert "provider_insufficient_balance" in result.text
+        assert "余额不足" in result.text
+        assert "event: done" not in result.text
+        assert "synthetic-test-key" not in result.text
+    finally:
+        client.close()
+        temp.cleanup()
+
+
+@pytest.mark.parametrize(
+    ("finish_reason", "code"),
+    (("length", "provider_output_truncated"), ("content_filter", "provider_content_filtered")),
+)
+def test_provider_partial_output_has_an_explicit_error(finish_reason, code):
+    response = _ContextResponse(lines=[
+        'data: {"choices":[{"delta":{"content":"partial"},"finish_reason":null}]}',
+        f'data: {{"choices":[{{"delta":{{}},"finish_reason":"{finish_reason}"}}]}}',
+        "data: [DONE]",
+    ])
+    with mock.patch(
+        "markinote_api.modules.agent.provider.requests.post",
+        return_value=response,
+    ):
+        result = list(stream_chat_completion([], [], "test", "deepseek", "deepseek-v4-flash"))
+    assert result == [{"type": "content", "content": "partial"}, {"type": "error", "code": code}]
 
 
 @pytest.mark.parametrize(

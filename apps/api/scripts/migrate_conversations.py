@@ -75,17 +75,20 @@ def migrate(
                     comparable_source = {**conversation}
                     comparable_existing.pop("updated_at", None)
                     comparable_source.pop("updated_at", None)
+                    # Each storage backend has its own revision history.
+                    comparable_existing.pop("_revision", None)
+                    comparable_source.pop("_revision", None)
                     if canonical_hash(comparable_existing) != canonical_hash(comparable_source):
                         if not overwrite_existing:
                             raise MigrationRecordError(
                                 "destination_conflict",
                                 "destination differs from source; freeze writes and use --overwrite-existing",
                             )
-                        destination.save(conversation)
+                        destination.save({**conversation, "_revision": saved["_revision"]})
                         report["migrated_count"] += 1
                         saved = destination.get(conversation_id)
                 else:
-                    destination.save(conversation)
+                    destination.save({key: value for key, value in conversation.items() if key != "_revision"})
                     report["migrated_count"] += 1
                     saved = destination.get(conversation_id)
                 if saved is None:
@@ -97,6 +100,8 @@ def migrate(
                 comparable_saved = {**saved}
                 comparable_source.pop("updated_at", None)
                 comparable_saved.pop("updated_at", None)
+                comparable_source.pop("_revision", None)
+                comparable_saved.pop("_revision", None)
                 item["destination_hash"] = canonical_hash(comparable_saved)
                 item["verification_hash"] = canonical_hash(comparable_source)
                 if item["destination_hash"] != item["verification_hash"]:

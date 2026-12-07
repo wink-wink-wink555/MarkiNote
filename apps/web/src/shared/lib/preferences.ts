@@ -2,6 +2,7 @@ export type ThemePreference = 'light' | 'dark' | 'blue' | 'pink';
 export type ReadingLineHeightPreference = 1.58 | 1.68 | 1.78;
 export type ReadingWidthPreference = 64 | 72 | 86 | 'adaptive' | 'fluid';
 export type DensityPreference = 'compact' | 'comfortable';
+export type ReplyLanguagePreference = 'auto' | 'interface' | 'zh-CN' | 'en' | 'fr' | 'ja';
 
 export interface UiPreferencesV1 {
   version: 1;
@@ -18,6 +19,7 @@ export interface UiPreferencesV1 {
 
 export interface UiPreferencesV2 extends Omit<UiPreferencesV1, 'version'> {
   version: 2;
+  aiReplyLanguage: ReplyLanguagePreference;
   readingFontSize: number;
   editorFontSize: number;
   readingLineHeight: ReadingLineHeightPreference;
@@ -40,6 +42,7 @@ const READING_GEOMETRY_VERSION_KEY = 'readingGeometryVersion';
 
 const THEMES: readonly ThemePreference[] = ['light', 'dark', 'blue', 'pink'];
 const LANGUAGES = ['zh-CN', 'en', 'fr', 'ja'] as const;
+const REPLY_LANGUAGES: readonly ReplyLanguagePreference[] = ['auto', 'interface', ...LANGUAGES];
 
 type PreferenceCandidate = Partial<Omit<UiPreferencesV2, 'version'>> & {
   version?: unknown;
@@ -148,6 +151,8 @@ function normalize(candidate: PreferenceCandidate): UiPreferencesV2 {
     splitRatio: clamp(candidate.splitRatio, 0.2, 0.8, 0.5),
     aiProvider: selectionId(candidate.aiProvider),
     aiModel: selectionId(candidate.aiModel),
+    aiReplyLanguage: REPLY_LANGUAGES.includes(candidate.aiReplyLanguage as ReplyLanguagePreference)
+      ? candidate.aiReplyLanguage as ReplyLanguagePreference : 'auto',
     readingFontSize: clampInteger(candidate.readingFontSize, 14, 20, 15),
     editorFontSize: clampInteger(candidate.editorFontSize, 12, 18, 14),
     readingLineHeight: normalizeReadingLineHeight(candidate.readingLineHeight),

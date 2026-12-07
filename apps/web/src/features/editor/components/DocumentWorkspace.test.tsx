@@ -7,6 +7,10 @@ import type { ReturnTypeOfWorkspace } from './types';
 function workspace(overrides: Partial<ReturnTypeOfWorkspace> = {}): ReturnTypeOfWorkspace {
   return {
     source: 'Draft',
+    missing: false,
+    currentSnapshot: vi.fn(() => ({ path: 'Guide.md', version: 'v1', ready: true, conflicted: false, dirty: true })),
+    preserveDraftForMove: vi.fn(),
+    saveReviewedDraft: vi.fn(),
     setSource: vi.fn(),
     html: '',
     title: 'Guide.md',
@@ -187,6 +191,7 @@ describe('DocumentWorkspace semantics', () => {
     const loadDiskVersion = vi.fn();
     const conflict = {
       source: 'external' as const,
+      baseSource: '# Base',
       diskSource: '# Disk revision',
       diskHtml: '<h1>Disk revision</h1>',
       diskVersion: 'v2',

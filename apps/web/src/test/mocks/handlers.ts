@@ -26,6 +26,8 @@ export const handlers = [
   }),
   http.get(api('/api/v1/documents/folders'), () => HttpResponse.json({ success: true, folders: [{ path: '', name: 'Root', level: 0 }, { path: 'docs', name: 'docs', level: 1 }] })),
   http.get(api('/api/v1/documents/changes'), () => HttpResponse.json({ dir_mtime: 1, file_mtime: 1 })),
+  http.get(api('/api/v1/documents/state'), ({ request }) => HttpResponse.json({ path: new URL(request.url).searchParams.get('path'), state: new URL(request.url).searchParams.get('mode') === 'identity' ? 'target-v1' : 'state-v1' })),
+  http.get(api('/api/v1/documents/trash'), () => HttpResponse.json({ items: [] })),
   http.get(api('/api/v1/documents/content'), ({ request }) => {
     const path = new URL(request.url).searchParams.get('path') ?? '';
     return HttpResponse.json({ path, filename: path.split('/').at(-1), content: markdown, size: markdown.length, modified: '2026-01-02T12:00:00', version: 'v1' });
@@ -34,6 +36,7 @@ export const handlers = [
   http.put(api('/api/v1/documents/content'), () => HttpResponse.json({ success: true, version: 'v2' })),
   http.get(api('/api/v1/agent/providers'), () => HttpResponse.json({ providers: { deepseek: { name: 'DeepSeek', models: [{ id: 'deepseek-v4-flash', name: 'DeepSeek V4 Flash' }] } }, limits: { max_attachment_files: 5 }, serverKeyConfigured: true })),
   http.post(api('/api/v1/agent/validate-key'), () => HttpResponse.json({ success: true, message: 'Connected' })),
+  http.get(api('/api/v1/conversations/:id/tasks'), () => HttpResponse.json([])),
   http.get(api('/api/v1/conversations'), () => HttpResponse.json({ items: [] })),
   http.post(api('/api/v1/agent/chat'), async () => {
     await delay(5);

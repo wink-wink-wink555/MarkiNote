@@ -8,7 +8,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from sqlalchemy import (
     JSON,
@@ -25,15 +25,38 @@ from sqlalchemy import (
     func,
     inspect,
     select,
+    update,
 )
-from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, relationship, sessionmaker
+from sqlalchemy.engine import CursorResult
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import DeclarativeBase, Mapped, Session, joinedload, mapped_column, relationship, sessionmaker
 
+from markinote_api.modules.conversations.tasks import pending_tasks
+from markinote_api.platform.errors import Problem
 from markinote_api.platform.io import atomic_write_json, resource_lock
 from markinote_api.platform.paths import PathValidationError, resolve_under_root, validate_storage_id
 
-EXPECTED_SCHEMA_REVISION = "20260718_0003"
+EXPECTED_SCHEMA_REVISION = "20260718_0004"
 
 ConversationData = dict[str, Any]
+
+
+def _revision_conflict() -> Problem:
+    return Problem(
+        409,
+        "conversation_revision_conflict",
+        "Conversation changed",
+        "The conversation was changed or deleted; reload it before continuing.",
+    )
+
+
+def _conversation_revision(value: ConversationData, *, default: int | None = None) -> int | None:
+    revision = value.get("_revision", default)
+    if revision is None:
+        return None
+    if not isinstance(revision, int) or isinstance(revision, bool) or revision < 0:
+        raise ValueError("invalid conversation revision")
+    return revision
 
 
 class ConversationRepository(ABC):
@@ -129,12 +152,21 @@ class JsonConversationRepository(ConversationRepository):
 
     def get(self, conversation_id: str) -> ConversationData | None:
         path = self._path(conversation_id)
-        if not path.is_file():
-            return None
-        try:
-            return self._read(path)
-        except (OSError, ValueError, json.JSONDecodeError):
-            return None
+        with resource_lock(path):
+            try:
+                value = self._read(path)
+                if value.get("id") != conversation_id:
+                    raise ValueError("conversation id does not match storage record")
+                return value
+            except FileNotFoundError:
+                return None
+            except (OSError, ValueError) as error:
+                raise Problem(
+                    503,
+                    "conversation_storage_unavailable",
+                    "Conversation storage unavailable",
+                    "The existing conversation cannot be read; retain the storage record and retry.",
+                ) from error
 
     def save(self, conversation: ConversationData) -> None:
         conversation_id = str(conversation.get("id", ""))
@@ -142,8 +174,20 @@ class JsonConversationRepository(ConversationRepository):
         snapshot = copy.deepcopy(conversation)
         snapshot["updated_at"] = datetime.now(UTC).isoformat()
         with resource_lock(path):
+            current = self.get(conversation_id)
+            expected = _conversation_revision(conversation)
+            if current is None:
+                if expected is not None:
+                    raise _revision_conflict()
+                revision = 1
+            else:
+                if expected != _conversation_revision(current):
+                    raise _revision_conflict()
+                revision = int(current["_revision"]) + 1
+            snapshot["_revision"] = revision
             atomic_write_json(path, snapshot)
         conversation["updated_at"] = snapshot["updated_at"]
+        conversation["_revision"] = revision
 
     def delete(self, conversation_id: str) -> bool:
         path = self._path(conversation_id)
@@ -159,6 +203,10 @@ class JsonConversationRepository(ConversationRepository):
             value = json.load(stream)
         if not isinstance(value, dict) or not isinstance(value.get("messages", []), list):
             raise ValueError("invalid conversation document")
+        revision = _conversation_revision(value, default=0)
+        if revision is None:
+            raise ValueError("invalid conversation revision")
+        value["_revision"] = revision
         return value
 
 
@@ -173,6 +221,7 @@ class ConversationRecord(Base):
     title: Mapped[str] = mapped_column(String(200), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
+    revision: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     metadata_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
     messages: Mapped[list[MessageRecord]] = relationship(
         back_populates="conversation",
@@ -234,7 +283,7 @@ class AgentRunRecord(Base):
     __tablename__ = "agent_runs"
     __table_args__ = (
         CheckConstraint(
-            "state IN ('running', 'completed', 'failed', 'cancelled')",
+            "state IN ('running', 'completed', 'failed', 'cancelled', 'waiting_approval', 'waiting_input')",
             name="ck_agent_runs_state",
         ),
         Index("ix_agent_runs_state_finished_at", "state", "finished_at"),
@@ -330,6 +379,8 @@ class SqlConversationRepository(ConversationRepository):
             values: list[ConversationData] = []
             for record, message_count in rows:
                 value = self._to_data(record, include_messages=False)
+                if value.get("_legacy_pending") or ("_pending_count" not in value and value.get("_proposals")):
+                    value["_pending_count"] = len(pending_tasks(self._to_data(record, include_messages=True)))
                 value["message_count"] = message_count
                 values.append(value)
             return values
@@ -337,11 +388,15 @@ class SqlConversationRepository(ConversationRepository):
     def get(self, conversation_id: str) -> ConversationData | None:
         validate_storage_id(conversation_id, "conversation id")
         with self.database.session() as session:
-            record = session.get(ConversationRecord, conversation_id)
+            # A single statement represents one consistent read of both the
+            # revision and its message sequence (including on READ COMMITTED).
+            record = session.execute(
+                select(ConversationRecord)
+                .options(joinedload(ConversationRecord.messages))
+                .where(ConversationRecord.id == conversation_id)
+            ).unique().scalar_one_or_none()
             if record is None:
                 return None
-            # Relationship data is materialized before the session closes.
-            _ = list(record.messages)
             return self._to_data(record, include_messages=True)
 
     def save(self, conversation: ConversationData) -> None:
@@ -352,25 +407,39 @@ class SqlConversationRepository(ConversationRepository):
         metadata = {
             key: value
             for key, value in conversation.items()
-            if key not in {"id", "title", "created_at", "updated_at", "messages"}
+            if key not in {"id", "title", "created_at", "updated_at", "messages", "_revision"}
         }
+        actionable = pending_tasks(conversation)
+        metadata["_pending_count"] = len(actionable)
+        # Older proposals lack a resumable task, so expiry removes them from the count.
+        if any(task["revision"] == 0 for task in actionable):
+            metadata["_legacy_pending"] = True
+        expected = _conversation_revision(conversation)
+        revision = 1 if expected is None else expected + 1
         with self.database.session() as session, session.begin():
-            record = session.get(ConversationRecord, conversation_id)
-            if record is None:
-                record = ConversationRecord(
-                    id=conversation_id,
-                    title=str(conversation.get("title", "New conversation"))[:200],
-                    created_at=created_at,
-                    updated_at=now,
-                    metadata_json=metadata,
-                )
-                session.add(record)
+            title = str(conversation.get("title", "New conversation"))[:200]
+            if expected is None:
+                session.add(ConversationRecord(
+                    id=conversation_id, title=title, created_at=created_at,
+                    updated_at=now, metadata_json=metadata, revision=revision,
+                ))
+                try:
+                    session.flush()
+                except IntegrityError as error:
+                    raise _revision_conflict() from error
             else:
-                record.title = str(conversation.get("title", record.title))[:200]
-                record.updated_at = now
-                record.metadata_json = metadata
+                result = session.execute(
+                    update(ConversationRecord)
+                    .where(
+                        ConversationRecord.id == conversation_id,
+                        ConversationRecord.revision == expected,
+                    )
+                    .values(title=title, updated_at=now, metadata_json=metadata, revision=revision)
+                )
+                if cast(CursorResult[Any], result).rowcount != 1:
+                    raise _revision_conflict()
+                # Delete messages only after atomically claiming this revision.
                 session.execute(delete(MessageRecord).where(MessageRecord.conversation_id == conversation_id))
-            session.flush()
             for index, message in enumerate(messages if isinstance(messages, list) else []):
                 if not isinstance(message, dict):
                     continue
@@ -389,6 +458,7 @@ class SqlConversationRepository(ConversationRepository):
                     )
                 )
         conversation["updated_at"] = now.isoformat()
+        conversation["_revision"] = revision
 
     def delete(self, conversation_id: str) -> bool:
         validate_storage_id(conversation_id, "conversation id")
@@ -410,8 +480,11 @@ class SqlConversationRepository(ConversationRepository):
             "created_at": _iso_datetime(record.created_at),
             "updated_at": _iso_datetime(record.updated_at),
             **(record.metadata_json or {}),
+            "_revision": record.revision,
         }
         if include_messages:
+            value.pop("_pending_count", None)
+            value.pop("_legacy_pending", None)
             value["messages"] = [
                 {"role": message.role, "content": message.content or "", **(message.payload or {})}
                 for message in record.messages

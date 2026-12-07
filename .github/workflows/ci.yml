@@ -302,7 +302,7 @@ jobs:
           uv run --frozen python apps/api/scripts/export_openapi.py
           npm run generate --prefix packages/api-client
           npm run typecheck --prefix packages/api-client
-          git diff --exit-code -- packages/api-client/openapi.json packages/api-client/src/generated.ts
+          git diff --exit-code -- packages/api-client/openapi.json packages/api-client/agent-sse.asyncapi.json packages/api-client/src/generated.ts
           test -z "$(git status --porcelain --untracked-files=all -- packages/api-client)"
 
       - name: Contract-focused tests
@@ -653,6 +653,23 @@ jobs:
         run: |
           python3 infra/ci/egress-topology-smoke.py \
             | tee .artifacts/container-smoke/egress-topology.json
+
+      - name: Set up Node for real workflow browser smoke
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Verify real editor conflict and Agent approval through the gateway
+        env:
+          MARKINOTE_WORKFLOW_API_IMAGE: markinote-api:ci
+          MARKINOTE_WORKFLOW_GATEWAY_IMAGE: markinote-gateway:ci
+        run: |
+          npm ci --prefix packages/api-client --ignore-scripts
+          npm ci --prefix apps/web --ignore-scripts
+          cd apps/web
+          npx playwright install --with-deps chromium
+          cd ../..
+          python3 infra/ci/real-workflow-smoke.py
 
       - name: Capture synthetic gateway performance baseline
         shell: bash

@@ -224,7 +224,7 @@ def test_external_web_content_requires_one_time_approval_before_current_file_wri
             response = client.post(
                 "/api/v1/agent/chat",
                 json={
-                    "message": "read the page and summarize it",
+                    "message": "Read the page and update the current document with its summary.",
                     "run_id": "external-content-run",
                     "provider": "deepseek",
                     "model": "deepseek-v4-flash",
@@ -258,56 +258,32 @@ def test_external_web_content_requires_one_time_approval_before_current_file_wri
         assert approval["target"] == "note.md"
         assert "外部不可信网页内容" in approval_result["result"]
 
-        # Approval is bound to the exact tool name and arguments. A provider
-        # may not swap in a different mutation on the approval round.
-        tool_then_reply.call = 0
+        # Approval executes the precise saved action even when the model
+        # service and key are unavailable. A repeated decision returns its
+        # persisted receipt without a second invocation or backup.
+        decision = {
+            "message": "approve the exact pending operation",
+            "conversation_id": conversation_id,
+            "approval_id": approval["id"],
+            "approval_decision": "approve",
+        }
         with mock.patch(
             "markinote_api.modules.agent.service.stream_chat_completion",
-            side_effect=tool_then_reply,
-        ):
-            mismatched = client.post(
-                "/api/v1/agent/chat",
-                json={
-                    "message": "approve the exact pending operation",
-                    "run_id": "external-content-mismatch-run",
-                    "conversation_id": conversation_id,
-                    "provider": "deepseek",
-                    "model": "deepseek-v4-flash",
-                    "api_key": "key",
-                    "context_file": "note.md",
-                    "allow_write_tools": True,
-                    "approval_id": approval["id"],
-                    "approval_decision": "approve",
-                },
-            )
-        assert mismatched.status_code == 200
-        assert note.read_text(encoding="utf-8") == "original"
-        assert "等待用户确认" in mismatched.text
-
-        approved_external_write_then_reply.call = 0
-        with mock.patch(
-            "markinote_api.modules.agent.service.stream_chat_completion",
-            side_effect=approved_external_write_then_reply,
-        ):
-            approved = client.post(
-                "/api/v1/agent/chat",
-                json={
-                    "message": "approve the exact pending operation",
-                    "run_id": "external-content-approved-run",
-                    "conversation_id": conversation_id,
-                    "provider": "deepseek",
-                    "model": "deepseek-v4-flash",
-                    "api_key": "key",
-                    "context_file": "note.md",
-                    "allow_write_tools": True,
-                    "approval_id": approval["id"],
-                    "approval_decision": "approve",
-                },
-            )
-
-        assert approved.status_code == 200
-        assert note.read_text(encoding="utf-8") == "injected overwrite"
-        assert approval["id"] in approved.text
+            side_effect=AssertionError("approval must not call provider"),
+        ) as provider:
+            approved = client.post("/api/v1/agent/chat", json=decision)
+            assert approved.status_code == 200
+            assert note.read_text(encoding="utf-8") == "injected overwrite"
+            receipt = client.get(f"/api/v1/agent/conversations/{conversation_id}/approvals/{approval['id']}")
+            assert receipt.status_code == 200
+            assert receipt.json()["approval"]["status"] == "approved"
+            assert receipt.json()["status"] == "succeeded"
+            assert receipt.json()["backup_info"]["operation_index"] is not None
+            repeated = client.post("/api/v1/agent/chat", json=decision)
+            assert repeated.status_code == 200
+            second = client.get(f"/api/v1/agent/conversations/{conversation_id}/approvals/{approval['id']}")
+            assert second.json() == receipt.json()
+            provider.assert_not_called()
     finally:
         client.close()
         temp.cleanup()
@@ -921,7 +897,7 @@ def test_duplicate_tool_replay_uses_only_its_historical_backup_group():
             response = client.post(
                 "/api/v1/agent/chat",
                 json={
-                    "message": "mix a new command with two replays",
+                    "message": "Update the current note and reconcile earlier operations.",
                     "run_id": run_id,
                     "conversation_id": conversation_id,
                     "provider": "deepseek",
@@ -1077,6 +1053,8 @@ def test_deictic_move_rejects_old_turn_path_and_allows_selected_attachment_retry
                     "api_key": "key",
                     "context_file": "个人介绍.md",
                     "attached_files": ["初步架构设计.txt"],
+                    "editable_files": ["初步架构设计.txt"],
+                    "writable_directories": ["游戏相关"],
                     "allow_write_tools": True,
                 },
             )
@@ -1143,7 +1121,14 @@ def test_deictic_move_with_multiple_selected_files_fails_closed():
             )
 
         assert response.status_code == 200
-        assert "本轮选择了多个文件" in response.text
+        events = [
+            json.loads(line.removeprefix("data: "))
+            for line in response.text.splitlines()
+            if line.startswith("data: ")
+        ]
+        assert events[-1]["data"]["state"] == "waiting_input"
+        assert events[-1]["data"]["reason"] == "select_target"
+        assert calls == 0
         assert (library / "one.md").exists()
         assert (library / "two.md").exists()
         assert not (library / "target" / "one.md").exists()
@@ -1200,6 +1185,7 @@ def test_deictic_write_cannot_overwrite_an_old_turn_file():
                     "api_key": "key",
                     "context_file": "个人介绍.md",
                     "attached_files": ["初步架构设计.txt"],
+                    "editable_files": ["初步架构设计.txt"],
                     "allow_write_tools": True,
                 },
             )

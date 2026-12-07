@@ -17,6 +17,19 @@ DEFAULT_MAX_PROVIDER_EVENTS = 4_096
 DEFAULT_MAX_PROVIDER_BYTES = 8 * 1024 * 1024
 DEFAULT_MAX_PROVIDER_ELAPSED_SECONDS = 10 * 60
 
+PROVIDER_HTTP_ERROR_CODES = {
+    400: "provider_invalid_request",
+    401: "provider_authentication_failed",
+    402: "provider_insufficient_balance",
+    403: "provider_access_denied",
+    404: "provider_model_unavailable",
+    408: "provider_request_timeout",
+    413: "provider_request_too_large",
+    422: "provider_invalid_request",
+    429: "provider_rate_limited",
+    504: "provider_request_timeout",
+}
+
 
 class _ProviderStreamBoundaryError(RuntimeError):
     """Stable internal signal for an untrusted upstream stream boundary."""
@@ -303,7 +316,10 @@ def stream_chat_completion(
                     'AI provider returned a non-success status',
                     extra={'provider': provider_id, 'http_status': resp.status_code},
                 )
-                yield {'type': 'error', 'message': 'AI 服务拒绝了请求，请检查配置后重试'}
+                code = PROVIDER_HTTP_ERROR_CODES.get(resp.status_code)
+                if code is None:
+                    code = 'provider_unavailable' if 500 <= resp.status_code < 600 else 'provider_error'
+                yield {'type': 'error', 'code': code}
                 return
             resp.encoding = 'utf-8'
             lines = iter(_iter_bounded_sse_lines(resp, max_frame_bytes))
@@ -373,6 +389,13 @@ def stream_chat_completion(
                 if finish == 'stop':
                     outcome = 'success'
                     yield {'type': 'done'}
+                    return
+                if finish in {'length', 'content_filter'}:
+                    outcome = 'error'
+                    yield {
+                        'type': 'error',
+                        'code': 'provider_output_truncated' if finish == 'length' else 'provider_content_filtered',
+                    }
                     return
                 if finish == 'tool_calls':
                     outcome = 'success'

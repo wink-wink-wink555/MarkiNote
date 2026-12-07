@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from unittest import mock
 
 import pytest
@@ -124,3 +125,62 @@ def test_backup_list_contract_includes_recovered_orphan_states(recovered_state: 
     finally:
         client.close()
         temp.cleanup()
+
+
+def test_rollback_receipt_remains_visible_after_backup_retention():
+    client, temporary = build_client()
+    try:
+        service = client.app.state.conversation_service
+        conversation = service.create("hello", "system")
+        manager = client.app.state.backup_manager
+        target = manager.library_dir / "note.md"
+        target.write_text("before", encoding="utf-8")
+        group = manager.create_operation_group(conversation["id"])
+        index = manager.backup_before_modify(group, "write_file", target.name)
+        target.write_text("after", encoding="utf-8")
+        manager.backup_after_modify(group, index, target.name)
+        manager.complete_operation_group(group)
+        conversation["messages"].append({
+            "role": "tool", "content": "modified",
+            "_tool_meta": {"backup_group_id": group, "backup_info": {"operation_index": index}},
+        })
+        service.repository.save(conversation)
+        response = client.post("/api/v1/operations/rollback", json={
+            "backupGroupId": group, "operationIndex": index,
+        })
+        assert response.status_code == 200
+        manager.cleanup(max_bytes=1)
+        assert manager.get_group_manifest(group) is None
+        reloaded = client.get(f"/api/v1/conversations/{conversation['id']}").json()["conversation"]
+        assert reloaded["messages"][0]["tool_meta"]["status"] == "rolled_back"
+    finally:
+        client.close()
+        temporary.cleanup()
+
+
+def test_recovery_diagnostics_return_metadata_without_recovery_payload():
+    client, temporary = build_client()
+    try:
+        manager = client.app.state.backup_manager
+        directory = manager.backup_dir / "conversation-sagas" / "diagnostic-example"
+        directory.mkdir(exist_ok=False, parents=True)
+        record_path = directory / "record.json"
+        payload = {
+            "id": "diagnostic-example", "version": 1, "conversation_id": "conversation",
+            "stage": "compensation_failed",
+            "target_messages": [{"role": "assistant", "content": "private recovery material"}],
+            "path_snapshots": [], "manifest_snapshots": {}, "steps": [],
+        }
+        record_path.write_text(json.dumps(payload), encoding="utf-8")
+        response = client.get("/api/v1/operations/recovery")
+        assert response.status_code == 200
+        assert response.json()["quota"]["saga_bytes"] >= record_path.stat().st_size
+        assert response.json()["items"][0]["recovery_required"] is True
+        detail = client.get("/api/v1/operations/recovery/diagnostic-example")
+        assert detail.status_code == 200
+        assert detail.json()["integrity"] == "unverified"
+        assert "private recovery material" not in response.text + detail.text
+        assert json.loads(record_path.read_text(encoding="utf-8")) == payload
+    finally:
+        client.close()
+        temporary.cleanup()

@@ -1,26 +1,45 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Bot, History, KeyRound, MessageSquarePlus, MoreHorizontal, Paperclip, Send, Settings2, ShieldCheck, Square, X } from 'lucide-react';
+import { ArrowLeft, Bot, Check, ChevronDown, History, KeyRound, MessageSquarePlus, MoreHorizontal, Paperclip, Send, Settings2, ShieldCheck, Square, X } from 'lucide-react';
 import { type FormEvent, type KeyboardEvent as ReactKeyboardEvent, type RefObject, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { errorMessage, type DocumentMutation } from '@/shared/api';
 import { basename } from '@/shared/lib/format';
 import { DropdownMenu } from '@/shared/ui/DropdownMenu';
 import { aiApi } from '../api/aiApi';
-import { useAiChat } from '../model/useAiChat';
-import type { MessageEntry } from '../model/types';
+import { useAiChat, type PrepareChatContext } from '../model/useAiChat';
+import { languages } from '@/shared/i18n';
+import type { ChatEntry, MessageEntry, ToolEntry } from '../model/types';
 import { AttachmentPicker } from './AttachmentPicker';
 import { ChatMessage } from './ChatMessage';
 import { HistoryPanel } from './HistoryPanel';
+import { PendingTasks } from './PendingTasks';
 import { ToolCard } from './ToolCard';
+import { WritableDirectoryPicker } from './WritableDirectoryPicker';
 
 interface Props {
   open: boolean;
+  onActivityChange?: (active: boolean) => void;
   active?: boolean;
   onClose: () => void;
   contextFile: string;
   language: string;
   onFilesChanged: (source: 'ai' | 'rollback', mutations?: DocumentMutation[]) => void;
-  beforeSend?: () => Promise<boolean>;
+  beforeSend?: PrepareChatContext;
+}
+
+function groupReads(entries: ChatEntry[]): (ChatEntry | ToolEntry[])[] {
+  const groups: (ChatEntry | ToolEntry[])[] = [];
+  let reads: ToolEntry[] = [];
+  const flush = () => {
+    if (reads.length) groups.push(reads.length === 1 ? reads[0]! : reads);
+    reads = [];
+  };
+  for (const entry of entries) {
+    if (entry.kind === 'tool' && entry.name === 'read_file' && entry.status === 'done' && !entry.approval) reads.push(entry);
+    else { flush(); groups.push(entry); }
+  }
+  flush();
+  return groups;
 }
 
 const BOTTOM_FOLLOW_THRESHOLD = 96;
@@ -35,7 +54,7 @@ function focusSoon(ref: RefObject<HTMLElement | null>): void {
   window.setTimeout(() => ref.current?.focus(), 0);
 }
 
-export function ChatPanel({ open, active = open, onClose, contextFile, language, onFilesChanged, beforeSend }: Props) {
+export function ChatPanel({ open, onActivityChange, active = open, onClose, contextFile, language, onFilesChanged, beforeSend }: Props) {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
   const providers = useQuery({
@@ -52,6 +71,7 @@ export function ChatPanel({ open, active = open, onClose, contextFile, language,
     allowWriteTools,
     clearApiKey,
     loadConversation,
+    cancelHistoryLoad,
     model: selectedModel,
     provider: selectedProviderId,
     rollbackPending,
@@ -59,13 +79,19 @@ export function ChatPanel({ open, active = open, onClose, contextFile, language,
     setAllowWriteTools,
     setModel,
     setProvider,
-    stop,
     truncate,
   } = chat;
   const [input, setInput] = useState('');
-  const [settingsOpen, setSettingsOpen] = useState(false);
-  const [historyOpen, setHistoryOpen] = useState(false);
+  const [view, setView] = useState<'chat' | 'settings' | 'history'>('chat');
+  const historyOpen = view === 'history';
+  const settingsOpen = view === 'settings';
+  const directoryTrigger = useRef<HTMLButtonElement>(null);
+  const backButton = useRef<HTMLButtonElement>(null);
+  const returnTo = useRef<HTMLElement | null>(null);
+  const historySelection = useRef(0);
+  const [loadingHistory, setLoadingHistory] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
+  const [directoryPickerOpen, setDirectoryPickerOpen] = useState(false);
   const [keyStatus, setKeyStatus] = useState<KeyStatus>(null);
   const [validating, setValidating] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -77,10 +103,12 @@ export function ChatPanel({ open, active = open, onClose, contextFile, language,
   const followLatest = useRef(true);
 
   const maxAttachments = providers.data?.limits.max_attachment_files ?? 5;
+  const maxMessageChars = providers.data?.limits.max_message_chars;
   const providerEntries = Object.entries(providers.data?.providers ?? {});
   const selectedProvider = providers.data?.providers[chat.provider];
   const keyAvailable = Boolean(chat.apiKey || serverKeyConfigured);
-  const canSubmit = Boolean(active && input.trim() && chat.provider && chat.model && !providers.isPending && !providers.isError && !rollbackPending && !submitting);
+  const messageTooLong = maxMessageChars !== undefined && Array.from(input.trim()).length > maxMessageChars;
+  const canSubmit = Boolean(active && input.trim() && !messageTooLong && chat.provider && chat.model && !providers.isPending && !providers.isError && !rollbackPending && !submitting && chat.taskNotice !== 'refresh_history');
 
   useEffect(() => {
     if (!providers.data) return;
@@ -93,18 +121,12 @@ export function ChatPanel({ open, active = open, onClose, contextFile, language,
     if (model !== selectedModel) setModel(model);
   }, [providers.data, selectedModel, selectedProviderId, setModel, setProvider]);
 
+  useEffect(() => { onActivityChange?.(chat.streaming); }, [chat.streaming, onActivityChange]);
   useEffect(() => {
-    if (active) {
-      followLatest.current = true;
-      return;
-    }
-    stop();
-    setKeyStatus(null);
-    setValidating(false);
-    setSettingsOpen(false);
-    setHistoryOpen(false);
+    if (active) return;
     setPickerOpen(false);
-  }, [active, stop]);
+    setDirectoryPickerOpen(false);
+  }, [active]);
 
   useLayoutEffect(() => {
     const field = composer.current;
@@ -117,16 +139,16 @@ export function ChatPanel({ open, active = open, onClose, contextFile, language,
     if (field.scrollHeight <= 0) return;
     field.style.height = `${Math.min(field.scrollHeight, maxHeight)}px`;
     field.style.overflowY = field.scrollHeight > maxHeight ? 'auto' : 'hidden';
-  }, [active, historyOpen, input]);
+  }, [active, view, input]);
 
   useEffect(() => {
-    if (!active || !followLatest.current) return undefined;
+    if (!active || view !== 'chat' || !followLatest.current) return undefined;
     const frame = window.requestAnimationFrame(() => {
       const container = messages.current;
       if (container) container.scrollTop = container.scrollHeight;
     });
     return () => window.cancelAnimationFrame(frame);
-  }, [active, chat.entries, chat.streaming]);
+  }, [active, view, chat.entries, chat.streaming]);
 
   const focusComposer = useCallback(() => focusSoon(composer), []);
   const openPicker = useCallback((trigger: HTMLButtonElement) => {
@@ -137,25 +159,36 @@ export function ChatPanel({ open, active = open, onClose, contextFile, language,
     setPickerOpen(false);
     focusSoon(pickerTrigger);
   }, []);
-  const closeHistory = useCallback(() => {
-    setHistoryOpen(false);
-    focusSoon(moreTrigger);
-  }, []);
+  const backToChat = useCallback(() => {
+    historySelection.current += 1;
+    cancelHistoryLoad();
+    setLoadingHistory(false);
+    setView('chat');
+    window.setTimeout(() => (returnTo.current?.isConnected ? returnTo.current : moreTrigger.current)?.focus(), 0);
+  }, [cancelHistoryLoad]);
   const closePanel = useCallback(() => {
-    stop();
-    setKeyStatus(null);
-    setSettingsOpen(false);
     onClose();
     window.setTimeout(() => document.querySelector<HTMLElement>('[aria-controls="ai-panel"]')?.focus(), 0);
-  }, [onClose, stop]);
-  const showSettings = useCallback(() => {
-    setHistoryOpen(false);
-    setSettingsOpen(true);
+  }, [onClose]);
+  const openView = useCallback((next: 'settings' | 'history', trigger?: HTMLElement) => {
+    const focused = document.activeElement;
+    returnTo.current = trigger ?? (focused instanceof HTMLElement && focused !== document.body ? focused : moreTrigger.current);
+    setView(next);
+    focusSoon(backButton);
   }, []);
-  const closeSettings = useCallback(() => {
-    setSettingsOpen(false);
-    focusSoon(moreTrigger);
-  }, []);
+  const showSettings = useCallback((trigger?: HTMLElement) => openView('settings', trigger), [openView]);
+  useEffect(() => {
+    if (!active || view === 'chat') return;
+    const escape = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented || document.querySelector('.modal-backdrop, .menu-popover-portal')) return;
+      if (!document.getElementById('ai-panel')?.contains(document.activeElement)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      backToChat();
+    };
+    document.addEventListener('keydown', escape, true);
+    return () => document.removeEventListener('keydown', escape, true);
+  }, [active, backToChat, view]);
   const editMessage = useCallback(async (entry: MessageEntry) => {
     if (!window.confirm(t('editConfirm'))) return;
     const text = await truncate(entry, true);
@@ -171,7 +204,7 @@ export function ChatPanel({ open, active = open, onClose, contextFile, language,
   const submit = async (event: FormEvent) => {
     event.preventDefault();
     if (!active || chat.streaming || submitting) return;
-    if (!keyAvailable) {
+    if (!keyAvailable && !chat.canContinueLocally(input)) {
       showSettings();
       window.setTimeout(() => document.querySelector<HTMLInputElement>('#ai-api-key')?.focus(), 0);
       return;
@@ -185,7 +218,7 @@ export function ChatPanel({ open, active = open, onClose, contextFile, language,
     setSubmitting(true);
     try {
       const outcome = await chat.send(text);
-      if (!outcome.started) {
+      if (!outcome.started && !outcome.cancelled) {
         setInput((current) => current || text);
       } else if (outcome.completed) {
         await queryClient.invalidateQueries({ queryKey: ['ai-conversations'] });
@@ -218,6 +251,7 @@ export function ChatPanel({ open, active = open, onClose, contextFile, language,
   if (!open) return null;
   return <aside id="ai-panel" className="ai-panel" aria-label={t('ai')} aria-busy={providers.isPending}>
     <header className="ai-header">
+      {view === 'chat' ? <>
       <div className="ai-title">
         <span className="ai-logo" aria-hidden="true"><Bot size={18} /></span>
         <div>
@@ -230,10 +264,10 @@ export function ChatPanel({ open, active = open, onClose, contextFile, language,
         </div>
       </div>
       <div className="ai-header-actions">
-        <button className="icon-button" onClick={() => {
+        <button className="icon-button" disabled={chat.streaming || rollbackPending} onClick={() => {
           chat.newChat();
           setDismissedContextFile('');
-          setHistoryOpen(false);
+          setView('chat');
           followLatest.current = true;
           focusComposer();
         }} aria-label={t('newChat')} title={t('newChat')}><MessageSquarePlus size={17} aria-hidden="true" /></button>
@@ -248,10 +282,7 @@ export function ChatPanel({ open, active = open, onClose, contextFile, language,
               id: 'history',
               label: t('history'),
               icon: <History size={16} />,
-              onSelect: () => {
-                setSettingsOpen(false);
-                setHistoryOpen(true);
-              },
+              onSelect: () => openView('history'),
             },
             {
               id: 'settings',
@@ -261,8 +292,12 @@ export function ChatPanel({ open, active = open, onClose, contextFile, language,
             },
           ]}
         />
-        <button className="icon-button" onClick={closePanel} aria-label={t('close')}><X size={18} aria-hidden="true" /></button>
-      </div>
+        <button className="icon-button" onClick={closePanel} aria-label={t('collapseAi')} title={t('collapseAi')}><X size={18} aria-hidden="true" /></button>
+      </div></> : <>
+        <div className="ai-subtitle"><button ref={backButton} className="icon-button" onClick={backToChat} aria-label={t('back')}><ArrowLeft size={17} /></button>
+          <h2>{t(settingsOpen ? 'aiSettings' : 'history')}</h2></div>
+        <button className="icon-button" onClick={backToChat} aria-label={`${t('close')}: ${t(settingsOpen ? 'aiSettings' : 'history')}`}><X size={18} /></button>
+      </>}
     </header>
     {providers.isPending && <div className="ai-panel-loading" role="status">{t('loading')}</div>}
     {providers.isError && <div className="ai-panel-loading error" role="alert">
@@ -270,17 +305,23 @@ export function ChatPanel({ open, active = open, onClose, contextFile, language,
       <button type="button" className="button button-small" onClick={() => void providers.refetch()}>{t('retry')}</button>
     </div>}
 
-    {historyOpen ? <HistoryPanel
-      onBack={closeHistory}
-      onLoad={(id) => {
-        void loadConversation(id);
-        setHistoryOpen(false);
+    {historyOpen && <HistoryPanel
+      busy={chat.streaming}
+      loadingSelection={loadingHistory}
+      onLoad={async (id) => {
+        const selection = ++historySelection.current;
+        setLoadingHistory(true);
+        const loaded = await loadConversation(id);
+        if (selection !== historySelection.current) return;
+        setLoadingHistory(false);
+        if (!loaded) return;
+        setView('chat');
         followLatest.current = true;
         focusComposer();
       }}
       activeId={chat.conversationId}
       onDeletedActive={chat.newChat}
-    /> : <>
+    />}
       {settingsOpen && <section id="ai-settings-panel" className="ai-settings-panel" aria-label={t('aiSettings')}>
         <div className="settings-grid">
           <label>{t('provider')}<select name="markinote-ai-provider" value={chat.provider} onChange={(event) => {
@@ -292,6 +333,11 @@ export function ChatPanel({ open, active = open, onClose, contextFile, language,
           <label>{t('model')}<select name="markinote-ai-model" value={chat.model} onChange={(event) => chat.setModel(event.target.value)}>
             {selectedProvider?.models.map((model) => <option value={model.id} key={model.id}>{model.name}</option>)}
           </select></label>
+          <label>{t('replyLanguage')}<select name="markinote-ai-reply-language" aria-label={t('replyLanguage')} value={chat.replyLanguage} onChange={event => chat.setReplyLanguage(event.target.value as typeof chat.replyLanguage)} aria-describedby="ai-reply-language-help">
+            <option value="auto">{t('replyLanguageAuto')}</option>
+            <option value="interface">{t('replyLanguageInterface')}</option>
+            {languages.map(item => <option key={item.id} value={item.id}>{item.label}</option>)}
+          </select><small id="ai-reply-language-help">{t('replyLanguageHint')}</small></label>
         </div>
         <div className="api-key-setting">
           <label htmlFor="ai-api-key">{t('apiKey')}</label>
@@ -313,9 +359,22 @@ export function ChatPanel({ open, active = open, onClose, contextFile, language,
         </div>
         {keyStatus && <div id="ai-api-key-status" className={`key-status ${keyStatus.kind === 'error' ? 'danger' : ''}`} role={keyStatus.kind === 'error' ? 'alert' : 'status'} aria-live={keyStatus.kind === 'error' ? 'assertive' : 'polite'} aria-atomic="true">{keyStatus.message}</div>}
         <label className="toggle-row"><input name="markinote-ai-write-tools" type="checkbox" checked={allowWriteTools} onChange={(event) => setAllowWriteTools(event.target.checked)} /><span><strong>{t('writeTools')}</strong><small>{t('writeToolsHint')}</small></span></label>
-        <div className="modal-actions"><button type="button" className="button button-small" onClick={closeSettings} aria-label={`${t('close')}: ${t('aiSettings')}`}>{t('close')}</button></div>
+        {allowWriteTools && <button type="button" className="button" ref={directoryTrigger} onClick={() => setDirectoryPickerOpen(true)}>{t('chooseWritableDirectories')}</button>}
       </section>}
 
+    <div className="ai-chat-page" hidden={view !== 'chat'}>
+      {chat.taskNotice && <div className="workflow-notice" role="status">{t(`wf_${chat.taskNotice}`)}
+        {chat.taskNotice === 'refresh_tasks' && <button className="button button-small" onClick={() => void chat.retryTasks()}>{t('retry')}</button>}
+        {chat.taskNotice === 'refresh_history' && <button className="button button-small" disabled={chat.streaming || rollbackPending} onClick={() => void chat.retryHistory()}>{t('retry')}</button>}
+      </div>}
+      <PendingTasks tasks={chat.tasks ?? []} writeEnabled={allowWriteTools} reload={() => loadConversation(chat.conversationId)} disabled={chat.streaming || rollbackPending || chat.taskNotice === 'refresh_history'} onAct={(task, kind, target) => {
+        if (kind === 'resume' && !keyAvailable) {
+          showSettings();
+          window.setTimeout(() => document.querySelector<HTMLInputElement>('#ai-api-key')?.focus(), 0);
+          return;
+        }
+        void chat.actOnTask(task, kind, target).then(() => queryClient.invalidateQueries({ queryKey: ['ai-conversations'] }));
+      }} />
       <div
         id="ai-message-log"
         ref={messages}
@@ -339,32 +398,53 @@ export function ChatPanel({ open, active = open, onClose, contextFile, language,
             <button type="button" className="button" onClick={(event) => openPicker(event.currentTarget)} aria-haspopup="dialog" aria-expanded={pickerOpen}><Paperclip size={15} />{t('attach')}</button>
           </div>
         </div>}
-        {chat.entries.map((entry) => entry.kind === 'tool'
-          ? <ToolCard
+        {groupReads(chat.entries).map((entry) => Array.isArray(entry)
+          ? <details className="read-activity" key={entry[0]!.id}>
+              <summary>{t('readGroup', { count: entry.length })}</summary>
+              {entry.map(read => <ToolCard key={read.id} entry={read} onRollback={rollbackTool} />)}
+            </details>
+          : entry.kind === 'tool' ? <ToolCard
               key={entry.id}
               entry={entry}
+              conversationId={chat.conversationId}
               onRollback={rollbackTool}
-              rollbackDisabled={rollbackPending}
+              rollbackDisabled={rollbackPending || chat.streaming}
               onResolveApproval={chat.resolveApproval}
+              onCheckApproval={chat.checkApproval}
+              onClarify={(code) => {
+                if (code === 'write_permission_required') showSettings();
+                else setPickerOpen(true);
+              }}
               approvalDisabled={rollbackPending || chat.streaming}
             />
           : <ChatMessage
               key={entry.id}
               entry={entry}
               showTyping={chat.streaming && entry.role === 'assistant' && !entry.content}
-              rollbackDisabled={rollbackPending}
+              rollbackDisabled={rollbackPending || chat.streaming}
               onEdit={editMessage}
               onRollback={rollbackMessage}
             />)}
       </div>
 
       <div className="ai-composer">
+        {allowWriteTools && chat.writableDirectories.length > 0 && <div className="attachment-chips" aria-label={t('writableDirectories')}>{chat.writableDirectories.map((path) => <span key={path} className="attachment-chip context" title={path}>{`/${path || t('root')}`}<button type="button" aria-label={`${t('remove')}: /${path || t('root')}`} onClick={() => chat.setWritableDirectories((current) => current.filter((value) => value !== path))}><X size={13} aria-hidden="true" /></button></span>)}</div>}
+        <div className="composer-controls">
+          <select className="intent-select" aria-label={t('chatIntent')} aria-describedby="ai-mode-hint" value={chat.intent} onChange={e => chat.setIntent(e.target.value as typeof chat.intent)}>
+            {(['auto','ask','edit','review'] as const).map(value => <option key={value} value={value}>{t(`intent_${value}`)}</option>)}
+          </select>
+          {chat.conversationId && <DropdownMenu align="end" label={t('chatContext')} triggerClassName={`button button-small context-trigger ${chat.freshContext ? 'active' : ''}`}
+            trigger={<>{t(chat.freshContext ? 'freshContext' : 'chatContext')}<ChevronDown size={13} /></>}
+            items={[{ id: 'fresh', checked: chat.freshContext, label: t('freshContext'), icon: chat.freshContext ? <Check size={15} aria-hidden="true" /> : undefined, onSelect: () => chat.setFreshContext(!chat.freshContext) }]} />}
+          <button type="button" className="button button-small composer-permission" title={t('writeToolsHint')} onClick={event => showSettings(event.currentTarget)}><ShieldCheck size={13} aria-hidden="true" />{t(chat.intent === 'ask' ? 'turnReadOnly' : chat.intent === 'review' ? 'turnReviewOnly' : allowWriteTools ? 'turnScopedWrites' : chat.intent === 'edit' ? 'turnPermissionRequired' : 'chatReadOnly')}</button>
+        </div>
+        <p className="ai-mode-hint" id="ai-mode-hint">{t(`modeHint_${chat.intent}`)} <span className="mode-persistence-hint">{t('modeHintPersistent')}</span></p>
         {requestContextFile || chat.attachments.length ? <div className="attachment-chips">
           {requestContextFile && <span className="attachment-chip context">
             {t('currentContext', { name: basename(requestContextFile) })}
             <button type="button" aria-label={`${t('remove')}: ${basename(requestContextFile)}`} onClick={() => setDismissedContextFile(requestContextFile)}><X size={13} aria-hidden="true" /></button>
           </span>}
-          {chat.attachments.map((file) => <span className="attachment-chip" key={file}>{basename(file)}<button type="button" aria-label={`${t('remove')}: ${basename(file)}`} onClick={() => chat.setAttachments(chat.attachments.filter((item) => item !== file))}><X size={13} aria-hidden="true" /></button></span>)}
+          {chat.attachments.map((file) => <span className="attachment-chip attachment-role-chip" key={file} title={file}>{basename(file)}<button type="button" className="attachment-role-toggle" aria-label={`${t('attachmentEditable')}: ${file}`} aria-pressed={chat.editableFiles.includes(file)} onClick={() => chat.toggleAttachmentRole(file)}>{t(chat.editableFiles.includes(file) ? 'attachmentEditable' : 'attachmentReference')}</button><button type="button" aria-label={`${t('remove')}: ${basename(file)}`} onClick={() => chat.setAttachments(chat.attachments.filter((item) => item !== file))}><X size={13} aria-hidden="true" /></button></span>)}
         </div> : null}
         <form onSubmit={submit} aria-label={t('messageLabel')}>
           <button
@@ -401,9 +481,10 @@ export function ChatPanel({ open, active = open, onClose, contextFile, language,
           >{chat.streaming ? <Square size={15} fill="currentColor" aria-hidden="true" /> : <Send size={17} aria-hidden="true" />}</button>
         </form>
         <div id="ai-composer-meta" className="composer-meta">
-          <span><ShieldCheck size={12} aria-hidden="true" />{chat.apiKey ? t('apiKeyMemory') : serverKeyConfigured ? t('serverApiKey') : t('apiKeyMemory')}</span>
+          {messageTooLong && <span role="alert">{t('chatMessageTooLong', { count: maxMessageChars })}</span>}
         </div>
       </div>
+    </div>
       {pickerOpen && <AttachmentPicker
         open
         selected={chat.attachments}
@@ -412,6 +493,6 @@ export function ChatPanel({ open, active = open, onClose, contextFile, language,
         onChange={chat.setAttachments}
         onClose={closePicker}
       />}
-    </>}
+      {directoryPickerOpen && <WritableDirectoryPicker selected={chat.writableDirectories} onChange={chat.setWritableDirectories} onClose={() => { setDirectoryPickerOpen(false); focusSoon(directoryTrigger); }} />}
   </aside>;
 }

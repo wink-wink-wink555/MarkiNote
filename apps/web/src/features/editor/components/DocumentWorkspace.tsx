@@ -67,6 +67,7 @@ export function DocumentWorkspace({ workspace, dark, editorLineWrap = true, spli
     <h1 id={titleId}>{workspace.title}</h1>
     <p role="alert">{workspace.error || t('documentLoadFailed', { defaultValue: 'This document could not be loaded.' })}</p>
     <button type="button" className="button button-primary" onClick={() => void workspace.reloadFromDisk()}>{t('retry')}</button>
+    {workspace.recoverableDraft && <button type="button" className="button" onClick={() => downloadMarkdown(workspace.title, workspace.recoverableDraft!.source)}>{t('downloadMarkdown')}</button>}
   </section>;
   if (!workspace.title && !workspace.loading) return <section className="empty-workspace" aria-labelledby={titleId}>
     <div className="empty-illustration" aria-hidden="true"><TextCursorInput size={34} /></div>
@@ -125,7 +126,7 @@ export function DocumentWorkspace({ workspace, dark, editorLineWrap = true, spli
         <button
           type="button"
           className="button button-primary touch-target"
-          disabled={!workspace.dirty || workspace.saving}
+          disabled={!workspace.dirty || workspace.saving || workspace.missing || Boolean(workspace.conflict)}
           aria-describedby={saveStatusId}
           aria-keyshortcuts="Control+S Meta+S"
           onClick={() => void workspace.save()}
@@ -137,9 +138,20 @@ export function DocumentWorkspace({ workspace, dark, editorLineWrap = true, spli
       </div>
     </header>
     <div className="workspace-notices">
+      {workspace.missing && <div className="conflict-banner" role="alert"><AlertTriangle size={19} aria-hidden="true" /><div><strong>{t('documentMissingTitle')}</strong><p>{t('documentMissingBody')}</p></div><div className="conflict-actions"><button type="button" className="button" onClick={() => downloadMarkdown(workspace.title, workspace.source)}>{t('downloadMarkdown')}</button><button type="button" className="button" onClick={() => void workspace.refreshExternal()}>{t('retry')}</button></div></div>}
       {workspace.conflict && <div className={`conflict-banner ${workspace.continuingLocal ? 'is-continuing' : ''}`.trim()} role="alert"><AlertTriangle size={19} aria-hidden="true" /><div><strong>{t('conflictTitle')}</strong><p id={conflictBodyId}>{workspace.continuingLocal
         ? t('conflictContinueBody', { defaultValue: 'Editing continues locally. This conflict remains unresolved until you reconcile the disk version.' })
-        : t('conflictBody', { source: workspace.conflict.source })}</p></div><div className="conflict-actions">{!workspace.continuingLocal && <button type="button" className="button" onClick={workspace.keepLocal}>{t('continueEditing', { defaultValue: 'Continue editing' })}</button>}<button type="button" className="button button-danger" aria-describedby={conflictBodyId} onClick={() => void workspace.loadDiskVersion()}>{t('loadDisk')}</button></div></div>}
+        : t('conflictBody', { source: workspace.conflict.source })}</p></div><div className="conflict-actions">{!workspace.continuingLocal && <button type="button" className="button" onClick={workspace.keepLocal}>{t('continueEditing', { defaultValue: 'Continue editing' })}</button>}<button type="button" className="button button-danger" aria-describedby={conflictBodyId} onClick={() => void workspace.loadDiskVersion()}>{t('loadDisk')}</button></div>
+        <details className="conflict-comparison" key={workspace.conflict.diskVersion}>
+          <summary>{t('compareVersions')}</summary>
+          <div className="conflict-comparison-grid">
+            <div><strong>{t('commonBase')}</strong><pre>{workspace.conflict.baseSource}</pre></div>
+            <div><strong>{t('diskVersion')}</strong><pre>{workspace.conflict.diskSource}</pre></div>
+          </div>
+          <label>{t('reviewedDraft')}<textarea value={workspace.source} onChange={(event) => workspace.setSource(event.target.value)} rows={6} /></label>
+          <button type="button" className="button button-primary" disabled={workspace.saving} onClick={() => void workspace.saveReviewedDraft()}>{t('submitReviewedDraft')}</button>
+        </details>
+      </div>}
       {workspace.recoverableDraft && <div className="conflict-banner draft-recovery-banner" role="status" aria-live="polite"><RotateCcw size={19} aria-hidden="true" /><div><strong>{t('draftRecoveryTitle', { defaultValue: 'Local draft available' })}</strong><p id={draftRecoveryBodyId}>{t('draftRecoveryBody', { defaultValue: 'The most recently replaced local draft is preserved and can be restored.' })}</p></div><div className="conflict-actions"><button type="button" className="button" aria-describedby={draftRecoveryBodyId} onClick={() => void workspace.recoverLocalDraft()}>{t('restoreDraft', { defaultValue: 'Restore draft' })}</button></div></div>}
       {workspace.largeFile && workspace.mode !== 'preview' && <div className="large-file-banner" role="status">{t('largeFile')}</div>}
       {(workspace.saveError || workspace.error || findError) && <div className="workspace-error" role="alert"><AlertTriangle size={18} />{workspace.saveError || workspace.error || findError}</div>}

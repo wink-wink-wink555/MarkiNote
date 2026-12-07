@@ -7,11 +7,13 @@ deletes are moved into a quota-managed recoverable trash area.
 
 from __future__ import annotations
 
+import hashlib
 import heapq
 import json
 import logging
 import os
 import shutil
+import stat
 import time
 import unicodedata
 import uuid
@@ -27,8 +29,10 @@ from markinote_api.modules.documents.errors import (
     DocumentNotFound,
     DocumentPathError,
     DocumentPermissionDenied,
+    DocumentPreconditionRequired,
     DocumentValidationError,
 )
+from markinote_api.modules.documents.validators import normalize_content_version
 from markinote_api.platform.files import allowed_file, safe_filename
 from markinote_api.platform.io import (
     atomic_write_bytes,
@@ -45,6 +49,7 @@ from markinote_api.platform.paths import (
 )
 
 LOGGER = logging.getLogger(__name__)
+MAX_RESOURCE_STATE_ENTRIES = 100_000
 
 
 def _utc_now() -> datetime:
@@ -130,7 +135,7 @@ class LocalDocumentStorage:
             raise DocumentValidationError("路径不是文件")
         if not allowed_file(path.name, self.allowed_extensions):
             raise DocumentValidationError("不支持的文件格式")
-        if path.is_symlink():
+        if path.is_symlink() or path.is_junction():
             raise DocumentPathError("禁止访问符号链接路径")
 
     def _check_payload_size(self, content: bytes) -> None:
@@ -142,7 +147,7 @@ class LocalDocumentStorage:
 
     @staticmethod
     def _path_size(path: Path) -> int:
-        if path.is_symlink():
+        if path.is_symlink() or path.is_junction():
             return 0
         if path.is_file():
             try:
@@ -155,11 +160,12 @@ class LocalDocumentStorage:
         for root, directories, files in os.walk(path, followlinks=False):
             root_path = Path(root)
             directories[:] = [
-                name for name in directories if not (root_path / name).is_symlink()
+                name for name in directories
+                if not (root_path / name).is_symlink() and not (root_path / name).is_junction()
             ]
             for name in files:
                 candidate = root_path / name
-                if candidate.is_symlink():
+                if candidate.is_symlink() or candidate.is_junction():
                     continue
                 try:
                     total += candidate.stat().st_size
@@ -186,7 +192,7 @@ class LocalDocumentStorage:
     @staticmethod
     def _entry_payload(entry: os.DirEntry[str], relative_path: str) -> dict[str, Any] | None:
         try:
-            if entry.is_symlink():
+            if entry.is_symlink() or entry.is_junction():
                 return None
             stat_info = entry.stat(follow_symlinks=False)
             if entry.is_dir(follow_symlinks=False):
@@ -237,8 +243,8 @@ class LocalDocumentStorage:
         items.sort(key=lambda item: (item["type"] != "folder", item["name"].casefold()))
         return items, normalized
 
-    def search(self, query: str, *, limit: int) -> dict[str, Any]:
-        """Search names and relative paths without loading document contents.
+    def search(self, query: str, *, limit: int, scope: str = "names") -> dict[str, Any]:
+        """Search names and relative paths, or explicitly search document text.
 
         A bounded heap retains only the best ``limit`` matches. The scan is
         O(N log K) for N visible filesystem entries and K returned results,
@@ -248,6 +254,8 @@ class LocalDocumentStorage:
         normalized_query = unicodedata.normalize("NFC", query.strip())
         if not normalized_query:
             raise DocumentValidationError("搜索关键词不能为空")
+        if scope not in {"names", "content"}:
+            raise DocumentValidationError("Unknown search scope")
         needle = normalized_query.casefold()
         result_limit = max(1, int(limit))
         candidates: list[_SearchCandidate] = []
@@ -264,7 +272,7 @@ class LocalDocumentStorage:
 
                 try:
                     for entry in entries:
-                        if entry.name.startswith(".") or entry.is_symlink():
+                        if entry.name.startswith(".") or entry.is_symlink() or entry.is_junction():
                             continue
                         relative = f"{prefix}/{entry.name}" if prefix else entry.name
                         relative = relative.replace("\\", "/")
@@ -282,7 +290,17 @@ class LocalDocumentStorage:
 
                         normalized_name = unicodedata.normalize("NFC", entry.name).casefold()
                         normalized_path = unicodedata.normalize("NFC", relative).casefold()
-                        if needle not in normalized_name and needle not in normalized_path:
+                        if scope == "content":
+                            if not is_document:
+                                continue
+                            try:
+                                document = self.read(relative)
+                            except (DocumentNotFound, DocumentValidationError, DocumentPathError,
+                                    DocumentPermissionDenied, DocumentCapacityExceeded, OSError):
+                                continue
+                            if needle not in unicodedata.normalize("NFC", document["content"]).casefold():
+                                continue
+                        elif needle not in normalized_name and needle not in normalized_path:
                             continue
                         payload = self._entry_payload(entry, relative)
                         if payload is None:
@@ -342,16 +360,67 @@ class LocalDocumentStorage:
             "version": content_version(raw),
         }
 
-    @staticmethod
-    def _normalize_version(value: str | None) -> str | None:
-        if value is None:
+    def _resource_state(self, source: Path) -> str | None:
+        """Snapshot identity and contents of a file or complete directory tree.
+
+        Call while holding the library lock. Refuse an incomplete snapshot.
+        """
+        if not source.exists():
             return None
-        normalized = value.strip()
-        if normalized.startswith("W/"):
-            normalized = normalized[2:].strip()
-        if len(normalized) >= 2 and normalized[0] == normalized[-1] == '"':
-            normalized = normalized[1:-1]
-        return normalized
+        stack = [source]
+        entries: list[tuple[Path, os.stat_result, str]] = []
+        total_bytes = 0
+        while stack:
+            entry = stack.pop()
+            info = entry.lstat()
+            if stat.S_ISLNK(info.st_mode) or entry.is_junction():
+                raise DocumentPathError("Cannot snapshot linked resources")
+            if stat.S_ISDIR(info.st_mode):
+                kind = "directory"
+                stack.extend(sorted(entry.iterdir(), key=lambda item: item.name, reverse=True))
+            elif stat.S_ISREG(info.st_mode):
+                kind = "file"
+                total_bytes += info.st_size
+            else:
+                raise DocumentValidationError("Cannot snapshot unsupported resource type")
+            entries.append((entry, info, kind))
+            if len(entries) > MAX_RESOURCE_STATE_ENTRIES:
+                raise DocumentCapacityExceeded("Review a smaller resource tree with fewer entries")
+            if self.max_library_bytes and total_bytes > self.max_library_bytes:
+                raise DocumentCapacityExceeded("Review a smaller resource tree within the configured library size limit")
+
+        digest = hashlib.sha256()
+        for entry, info, kind in entries:
+            version = file_version(entry) if kind == "file" else None
+            record = [
+                entry.relative_to(source).as_posix(), kind, info.st_dev,
+                info.st_ino, info.st_ctime_ns, info.st_mtime_ns, info.st_size, version,
+            ]
+            digest.update(json.dumps(record, ensure_ascii=True).encode("ascii") + b"\n")
+        return digest.hexdigest()
+
+    @staticmethod
+    def _identity_state(path: Path) -> str | None:
+        if not path.exists():
+            return None
+        info = path.lstat()
+        if not stat.S_ISDIR(info.st_mode) or path.is_junction():
+            raise DocumentValidationError("Destination must be an existing directory")
+        record = [info.st_dev, info.st_ino, info.st_ctime_ns, info.st_mtime_ns]
+        return content_version(json.dumps(record, separators=(",", ":")))
+
+    def resource_state(self, relative_path: str, *, mode: str = "tree") -> str | None:
+        with resource_lock(self.root):
+            source, _ = self._resolve(relative_path, allow_root=True)
+            if mode == "identity":
+                return self._identity_state(source)
+            if mode != "tree":
+                raise DocumentValidationError("Unknown resource state mode")
+            return self._resource_state(source)
+
+    def _check_resource_state(self, source: Path, expected_state: str | None) -> None:
+        if expected_state is not None and self._resource_state(source) != expected_state:
+            raise DocumentConflict("Resource changed after it was reviewed")
 
     def save(
         self,
@@ -362,19 +431,20 @@ class LocalDocumentStorage:
     ) -> dict[str, Any]:
         self._check_payload_size(content)
         path, normalized = self._resolve(relative_path, allow_root=False)
-        expected = self._normalize_version(expected_version)
+        expected = normalize_content_version(expected_version)
 
         with resource_lock(self.root):
             self._require_document(path, normalized)
             try:
                 current_size = path.stat().st_size
-                if expected is not None:
-                    current_version = file_version(path)
-                    if expected != current_version:
-                        raise DocumentConflict(
-                            "文件已被其他操作修改，请刷新后重试",
-                            details={"current_version": current_version},
-                        )
+                if expected is None:
+                    raise DocumentPreconditionRequired("保存已有文件需要读取时的版本")
+                current_version = file_version(path)
+                if expected != current_version:
+                    raise DocumentConflict(
+                        "文件已被其他操作修改，请刷新后重试",
+                        details={"current_version": current_version},
+                    )
                 self._ensure_library_capacity(len(content), current_size)
                 atomic_write_bytes(path, content)
             except PermissionError as exc:
@@ -487,21 +557,30 @@ class LocalDocumentStorage:
             "version": content_version(content),
         }
 
-    def move(self, source_path: str, target_path: str) -> dict[str, Any]:
+    def move(
+        self, source_path: str, target_path: str, *,
+        expected_state: str | None = None, expected_target_state: str | None = None,
+    ) -> dict[str, Any]:
         source, source_normalized = self._resolve(source_path, allow_root=False)
         target, _ = self._resolve(target_path, allow_root=True)
 
         with resource_lock(self.root):
+            self._check_resource_state(source, expected_state)
+            if expected_target_state is not None and self._identity_state(target) != expected_target_state:
+                raise DocumentConflict("Destination folder changed after it was reviewed")
             if not source.exists():
                 raise DocumentNotFound("源文件不存在")
-            if source.is_symlink():
+            if source.is_symlink() or source.is_junction():
                 raise DocumentPathError("禁止移动符号链接")
             if source == target or self._is_below(target, source):
                 raise DocumentValidationError("不能将文件夹移动到自身内部")
             if source.parent == target:
                 raise DocumentValidationError("项目已位于目标文件夹中")
             try:
-                target.mkdir(parents=True, exist_ok=True)
+                if expected_state is not None and not target.exists():
+                    raise DocumentConflict("The reviewed destination folder no longer exists")
+                if expected_state is None:
+                    target.mkdir(parents=True, exist_ok=True)
                 if not target.is_dir():
                     raise DocumentValidationError("目标必须是文件夹")
                 destination = self._unique_destination(target, source.name)
@@ -515,11 +594,14 @@ class LocalDocumentStorage:
             "filename": destination.name,
         }
 
-    def rename(self, old_path: str, new_name: str) -> dict[str, Any]:
+    def rename(
+        self, old_path: str, new_name: str, *, expected_state: str | None = None,
+    ) -> dict[str, Any]:
         source, old_normalized = self._resolve(old_path, allow_root=False)
         clean_name = self._validated_name(new_name)
 
         with resource_lock(self.root):
+            self._check_resource_state(source, expected_state)
             if not source.exists():
                 raise DocumentNotFound("文件或文件夹不存在")
             if source.is_file():
@@ -540,7 +622,9 @@ class LocalDocumentStorage:
             "new_name": clean_name,
         }
 
-    def relocate(self, source_path: str, destination_path: str) -> dict[str, Any]:
+    def relocate(
+        self, source_path: str, destination_path: str, *, expected_state: str | None = None,
+    ) -> dict[str, Any]:
         """Move or rename to one exact, already-parented destination.
 
         The public UI's ``move`` use case targets a directory and resolves
@@ -554,9 +638,10 @@ class LocalDocumentStorage:
         )
 
         with resource_lock(self.root):
+            self._check_resource_state(source, expected_state)
             if not source.exists():
                 raise DocumentNotFound("source does not exist")
-            if source.is_symlink():
+            if source.is_symlink() or source.is_junction():
                 raise DocumentPathError("symbolic links cannot be moved")
             if destination.exists():
                 raise DocumentAlreadyExists("destination already exists")
@@ -620,13 +705,14 @@ class LocalDocumentStorage:
             self._remove_trash_record(oldest)
             total_bytes -= size
 
-    def delete(self, relative_path: str) -> dict[str, Any]:
+    def delete(self, relative_path: str, *, expected_state: str | None = None) -> dict[str, Any]:
         source, normalized = self._resolve(relative_path, allow_root=False)
 
         with resource_lock(self.root), resource_lock(self.trash_root):
+            self._check_resource_state(source, expected_state)
             if not source.exists():
                 raise DocumentNotFound("文件或文件夹不存在")
-            if source.is_symlink():
+            if source.is_symlink() or source.is_junction():
                 raise DocumentPathError("禁止删除符号链接路径")
             item_type = "file" if source.is_file() else "folder" if source.is_dir() else None
             if item_type is None:
@@ -683,7 +769,9 @@ class LocalDocumentStorage:
 
         return metadata
 
-    def delete_with_external_snapshot(self, relative_path: str) -> dict[str, Any]:
+    def delete_with_external_snapshot(
+        self, relative_path: str, *, expected_state: str | None = None,
+    ) -> dict[str, Any]:
         """Delete after a caller has durably captured its own recovery snapshot.
 
         Agent operations use BackupManager as their recovery journal. Sending
@@ -692,9 +780,10 @@ class LocalDocumentStorage:
         """
         source, normalized = self._resolve(relative_path, allow_root=False)
         with resource_lock(self.root):
+            self._check_resource_state(source, expected_state)
             if not source.exists():
                 raise DocumentNotFound("document or folder does not exist")
-            if source.is_symlink():
+            if source.is_symlink() or source.is_junction():
                 raise DocumentPathError("symbolic links cannot be deleted")
             if source.is_file():
                 source.unlink()
@@ -790,6 +879,7 @@ class LocalDocumentStorage:
                                 if not entry.name.startswith(".")
                                 and entry.is_dir(follow_symlinks=False)
                                 and not entry.is_symlink()
+                                and not entry.is_junction()
                             ),
                             key=lambda entry: entry.name.casefold(),
                             reverse=True,
@@ -826,7 +916,7 @@ class LocalDocumentStorage:
                     dir_mtime = directory.stat().st_mtime
                     with os.scandir(directory) as entries:
                         for entry in entries:
-                            if entry.is_symlink():
+                            if entry.is_symlink() or entry.is_junction():
                                 continue
                             try:
                                 dir_mtime = max(

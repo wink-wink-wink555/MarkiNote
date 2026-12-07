@@ -38,3 +38,9 @@ DOCUMENT_CONFLICTS = Counter(
     "Optimistic document save conflicts by HTTP adapter.",
     ("adapter",),
 )
+
+DOCUMENT_PRECONDITION_FAILURES = Counter(
+    "markinote_document_precondition_failures_total",
+    "Rejected document mutations by fixed precondition outcome.",
+    ("reason",),
+)

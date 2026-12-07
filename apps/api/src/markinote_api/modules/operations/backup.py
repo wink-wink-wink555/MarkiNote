@@ -16,6 +16,10 @@ from markinote_api.platform.io import atomic_write_json, resource_lock
 from markinote_api.platform.paths import resolve_under_root, validate_storage_id
 
 LOGGER = logging.getLogger(__name__)
+SAGA_TERMINAL_STAGES = {
+    "committed", "abandoned_before_rollback", "rollback_failed_compensated",
+    "persistence_failed_compensated", "recovered_compensated",
+}
 
 
 class BackupCapacityError(ValueError):
@@ -75,7 +79,7 @@ class BackupManager:
             (group_dir / 'before').mkdir(parents=True, exist_ok=False)
             (group_dir / 'after').mkdir(parents=True, exist_ok=False)
             atomic_write_json(group_dir / 'manifest.json', {
-                'version': 3,
+                'version': 4,
                 'id': group_id,
                 'timestamp': now.isoformat(),
                 'conversation_id': conversation_id,
@@ -163,7 +167,15 @@ class BackupManager:
             self._save_manifest(group_dir, manifest)
             try:
                 if has_backup:
+                    before_fingerprint = self._path_fingerprint(source)
                     self._copy_path(source, snapshot)
+                    if (
+                        self._path_fingerprint(snapshot) != before_fingerprint
+                        or self._path_size(snapshot) != snapshot_bytes
+                    ):
+                        raise ValueError('before snapshot could not be verified')
+                else:
+                    before_fingerprint = None
             except Exception:
                 self._remove_path(snapshot)
                 manifest['quota_reserved_bytes'] = previous_reservation
@@ -178,6 +190,8 @@ class BackupManager:
                 'description': description,
                 'has_backup': has_backup,
                 'snapshot': snapshot_rel if has_backup else None,
+                'before_fingerprint': before_fingerprint,
+                'before_bytes': snapshot_bytes,
                 'timestamp': now.isoformat(),
                 'rolled_back_at': None,
             }
@@ -232,6 +246,13 @@ class BackupManager:
             try:
                 if require_after_match:
                     self._assert_after_state_unchanged(group_dir, operation)
+                    if operation.get('type') == 'move_item' and self._library_path(operation['path']).exists():
+                        # The destination may still match the applied command
+                        # even though a later writer reused the original path.
+                        raise RollbackRefusedError(
+                            'live_state_changed',
+                            'compensation refused: a document changed after the AI operation',
+                        )
                 self._restore_before_state(group_dir, operation)
             except (OSError, ValueError, KeyError):
                 LOGGER.error(
@@ -401,10 +422,7 @@ class BackupManager:
         operation_type = operation.get('type')
         target = self._library_path(operation['path'])
         if operation.get('has_backup'):
-            snapshot_rel = operation.get('snapshot') or operation['path']
-            snapshot = self._snapshot_path(group_dir, 'before', snapshot_rel)
-            if not snapshot.exists():
-                raise FileNotFoundError('before-operation snapshot does not exist')
+            snapshot = self._verified_before_snapshot(group_dir, operation)
             self._restore_snapshot(snapshot, target)
             if operation_type == 'move_item' and operation.get('target_path'):
                 self._remove_path(self._library_path(operation['target_path']))
@@ -449,9 +467,16 @@ class BackupManager:
             for operation in reversed(operations):
                 if operation.get('rolled_back_at'):
                     continue
+                # A crash after the filesystem swap but before manifest
+                # finalization leaves a durable, non-evictable recovery marker.
+                previous_rollback = operation.get('rollback_in_flight')
+                operation['rollback_in_flight'] = previous_rollback or self._utc_now().isoformat()
+                self._save_manifest(group_dir, manifest)
                 try:
                     self._rollback_one(group_dir, operation)
                     operation['rolled_back_at'] = self._utc_now().isoformat()
+                    operation.pop('rollback_in_flight', None)
+                    operation.pop('rollback_error', None)
                     changed += 1
                 except RollbackRefusedError as error:
                     LOGGER.warning(
@@ -462,6 +487,10 @@ class BackupManager:
                         },
                     )
                     warnings.append(error.public_message)
+                    if error.reason in {'recovery_snapshot_unavailable', 'before_state_unverifiable'}:
+                        operation['rollback_error'] = error.reason
+                    if not previous_rollback:
+                        operation.pop('rollback_in_flight', None)
                 except (OSError, ValueError, KeyError):
                     LOGGER.error(
                         "backup rollback operation failed",
@@ -505,17 +534,7 @@ class BackupManager:
                 self._remove_path(target)
             return
 
-        snapshot_rel = operation.get('snapshot')
-        if snapshot_rel:
-            snapshot = self._snapshot_path(group_dir, 'before', snapshot_rel)
-        else:
-            # Read-only compatibility for version-1 backup groups.
-            snapshot = self._snapshot_path(group_dir, 'before', operation['path'])
-        if not snapshot.exists():
-            raise RollbackRefusedError(
-                'recovery_snapshot_unavailable',
-                'rollback refused: the recovery snapshot is unavailable',
-            )
+        snapshot = self._verified_before_snapshot(group_dir, operation)
 
         # Materialize the complete recovery copy before touching live data.
         # The final swap is recoverable even for non-empty directories.
@@ -524,6 +543,27 @@ class BackupManager:
             # Restore the source first. A destination-cleanup failure may leave
             # a duplicate, but can no longer lose the only surviving copy.
             self._remove_path(self._library_path(move_target))
+
+    def _verified_before_snapshot(self, group_dir: Path, operation: dict) -> Path:
+        snapshot = self._snapshot_path(
+            group_dir, 'before', operation.get('snapshot') or operation['path']
+        )
+        if not snapshot.exists():
+            raise RollbackRefusedError(
+                'recovery_snapshot_unavailable',
+                'rollback refused: the recovery snapshot is unavailable',
+            )
+        expected = operation.get('before_fingerprint')
+        if (
+            not isinstance(expected, str)
+            or self._path_fingerprint(snapshot) != expected
+            or self._path_size(snapshot) != operation.get('before_bytes')
+        ):
+            raise RollbackRefusedError(
+                'before_state_unverifiable',
+                'rollback refused: the recovery snapshot failed integrity verification',
+            )
+        return snapshot
 
     def _restore_snapshot(self, snapshot: Path, target: Path) -> None:
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -612,7 +652,7 @@ class BackupManager:
     @staticmethod
     def _path_fingerprint(path: Path):
         digest = hashlib.sha256()
-        if path.is_symlink():
+        if path.is_symlink() or path.is_junction():
             raise ValueError('symbolic links cannot be fingerprinted')
         if path.is_file():
             digest.update(b'file\0')
@@ -624,7 +664,7 @@ class BackupManager:
             raise ValueError('unsupported resource type')
         digest.update(b'directory\0')
         for item in sorted(path.rglob('*'), key=lambda value: value.as_posix()):
-            if item.is_symlink():
+            if item.is_symlink() or item.is_junction():
                 raise ValueError('symbolic links cannot be fingerprinted')
             relative = item.relative_to(path).as_posix().encode('utf-8')
             digest.update(relative)
@@ -651,7 +691,7 @@ class BackupManager:
 
     @classmethod
     def _path_size(cls, path: Path):
-        if path.is_symlink():
+        if path.is_symlink() or path.is_junction():
             raise ValueError('symbolic links cannot be snapshotted')
         if path.is_file():
             return path.stat().st_size
@@ -659,7 +699,7 @@ class BackupManager:
             raise ValueError('unsupported snapshot source type')
         total = 0
         for item in path.rglob('*'):
-            if item.is_symlink():
+            if item.is_symlink() or item.is_junction():
                 raise ValueError('snapshot directories cannot contain symbolic links')
             if item.is_file():
                 total += item.stat().st_size
@@ -668,9 +708,78 @@ class BackupManager:
     def _group_usage(self, group_dir: Path, manifest=None):
         manifest = manifest if isinstance(manifest, dict) else self._load_manifest(group_dir)
         return max(
-            self._tree_size(group_dir),
+            self._path_size(group_dir),
             self._non_negative_int(manifest.get('quota_reserved_bytes')),
         )
+
+    def _saga_usage_and_pins(self) -> tuple[int, set[str], list[Path]]:
+        """Measure recovery records and protect their source backup groups."""
+        root = self.backup_dir / "conversation-sagas"
+        if not root.exists():
+            return 0, set(), []
+        protected: set[str] = set()
+        terminal_records: list[Path] = []
+        try:
+            size = self._path_size(root)
+            for directory in root.iterdir():
+                if (
+                    not directory.is_dir() or
+                    (not (directory / "record.json").is_file() and any(directory.iterdir()))
+                ):
+                    raise ValueError("recovery journal missing for retained data")
+            for record_path in sorted(root.glob("*/record.json")):
+                value = json.loads(record_path.read_text(encoding="utf-8"))
+                if not isinstance(value, dict):
+                    raise ValueError("invalid recovery record")
+                if value.get("stage") not in SAGA_TERMINAL_STAGES:
+                    for step in value.get("steps", []):
+                        protected.add(validate_storage_id(step["group_id"], "backup group ID"))
+                    for group_id in value.get("manifest_snapshots", {}):
+                        protected.add(validate_storage_id(group_id, "backup group ID"))
+                else:
+                    terminal_records.append(record_path.parent)
+            return size, protected, terminal_records
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            raise BackupCapacityError(
+                "conversation recovery storage cannot be verified; mutation was not applied"
+            ) from error
+
+    def quota_usage(self) -> dict[str, int]:
+        """Return content-free quota statistics, including retained recovery evidence."""
+        with resource_lock(self.backup_dir):
+            saga_bytes, _, _ = self._saga_usage_and_pins()
+            group_bytes = 0
+            for path in self.backup_dir.iterdir():
+                if path.is_dir() and not path.is_symlink() and (path / "manifest.json").is_file():
+                    with resource_lock(path):
+                        group_bytes += self._group_usage(path)
+            return {
+                "max_bytes": self.max_bytes,
+                "group_bytes": group_bytes,
+                "saga_bytes": saga_bytes,
+                "total_bytes": group_bytes + saga_bytes,
+            }
+
+    def check_saga_capacity(self, additional_bytes: int) -> None:
+        """Require capacity before taking recovery snapshots for a truncation."""
+        if self.quota_usage()["total_bytes"] + additional_bytes > self.max_bytes:
+            raise BackupCapacityError(
+                "insufficient recovery quota for this conversation rollback"
+            )
+
+    def _remove_terminal_saga(self, directory: Path) -> int:
+        """Remove only a record whose durable terminal decision is known."""
+        try:
+            if directory.is_symlink() or directory.is_junction():
+                return 0
+            record = json.loads((directory / "record.json").read_text(encoding="utf-8"))
+            if record.get("stage") not in SAGA_TERMINAL_STAGES:
+                return 0
+            size = self._path_size(directory)
+            shutil.rmtree(directory)
+            return size
+        except (OSError, ValueError, TypeError, AttributeError):
+            return 0
 
     def _ensure_capacity(self, current_group: Path, projected_usage: int):
         """Reserve space, evicting only older terminal groups.
@@ -683,7 +792,8 @@ class BackupManager:
                 f'recovery snapshot needs {projected_usage} bytes; backup quota is {self.max_bytes} bytes'
             )
 
-        total_usage = projected_usage
+        saga_bytes, protected_groups, terminal_sagas = self._saga_usage_and_pins()
+        total_usage = projected_usage + saga_bytes
         terminal_groups: list[tuple[Path, int]] = []
         for path in sorted(self.backup_dir.iterdir()):
             if path == current_group or not path.is_dir() or path.is_symlink():
@@ -705,8 +815,14 @@ class BackupManager:
             if (
                 manifest.get('state', 'completed') != 'active'
                 and not self._manifest_requires_recovery(manifest)
+                and path.name not in protected_groups
             ):
                 terminal_groups.append((path, usage))
+
+        for saga_dir in terminal_sagas:
+            if total_usage <= self.max_bytes:
+                break
+            total_usage -= self._remove_terminal_saga(saga_dir)
 
         for path, measured_usage in terminal_groups:
             if total_usage <= self.max_bytes:
@@ -756,6 +872,8 @@ class BackupManager:
         return any(
             (
                 operation.get('command_state') in {'prepared', 'applied', 'recovery_required'}
+                or bool(operation.get('rollback_in_flight'))
+                or bool(operation.get('rollback_error'))
                 or bool(operation.get('recovery_required'))
                 or bool(operation.get('recovery_error'))
                 or bool(operation.get('recovery_required_at'))
@@ -770,13 +888,7 @@ class BackupManager:
                 if not isinstance(operation, dict):
                     raise ValueError('operation entry is invalid')
                 if operation.get('has_backup'):
-                    snapshot_rel = operation.get('snapshot') or operation.get('path')
-                    if not isinstance(snapshot_rel, str):
-                        raise ValueError('operation snapshot path is invalid')
-                    snapshot = self._snapshot_path(group_dir, 'before', snapshot_rel)
-                    if not snapshot.exists():
-                        raise FileNotFoundError(f'missing before snapshot for operation {operation.get("index")}')
-                    self._path_size(snapshot)
+                    self._verified_before_snapshot(group_dir, operation)
         except (OSError, ValueError, TypeError):
             LOGGER.error(
                 "expired backup group failed integrity verification",
@@ -831,6 +943,10 @@ class BackupManager:
             return 0
         removed = 0
         with resource_lock(self.backup_dir):
+            try:
+                _, protected_groups, _ = self._saga_usage_and_pins()
+            except BackupCapacityError:
+                return 0
             for group_dir in self.backup_dir.iterdir():
                 manifest_path = group_dir / 'manifest.json'
                 if not group_dir.is_dir() or group_dir.is_symlink() or not manifest_path.is_file():
@@ -846,6 +962,7 @@ class BackupManager:
                             manifest.get('conversation_id') == conversation_id
                             and manifest.get('state', 'completed') != 'active'
                             and not self._manifest_requires_recovery(manifest)
+                            and group_dir.name not in protected_groups
                         ):
                             shutil.rmtree(group_dir)
                             removed += 1
@@ -857,6 +974,11 @@ class BackupManager:
         max_count = self.max_count if max_count is None else max(1, int(max_count))
         max_bytes = self.max_bytes if max_bytes is None else max(1, int(max_bytes))
         with resource_lock(self.backup_dir):
+            try:
+                saga_bytes, protected_groups, terminal_sagas = self._saga_usage_and_pins()
+            except BackupCapacityError:
+                # Never evict snapshots when recovery evidence is unreadable.
+                return
             groups = []
             now = self._utc_now()
             for path in sorted(self.backup_dir.iterdir()):
@@ -873,12 +995,18 @@ class BackupManager:
                             manifest = self._recover_expired_group(path, manifest, now)
                         if self._manifest_requires_recovery(manifest):
                             continue
+                        if path.name in protected_groups:
+                            continue
                         groups.append(path)
                     except (OSError, ValueError):
                         continue
 
             sizes = {path: self._tree_size(path) for path in groups}
-            total_size = sum(sizes.values())
+            total_size = saga_bytes + sum(sizes.values())
+            for index, saga_dir in enumerate(terminal_sagas):
+                if len(terminal_sagas) - index <= max_count and total_size <= max_bytes:
+                    break
+                total_size -= self._remove_terminal_saga(saga_dir)
             while groups and (len(groups) > max_count or total_size > max_bytes):
                 old = groups.pop(0)
                 with resource_lock(old):
@@ -901,11 +1029,11 @@ class BackupManager:
 
     @staticmethod
     def _copy_path(source: Path, destination: Path):
-        if source.is_symlink():
+        if source.is_symlink() or source.is_junction():
             raise ValueError('不备份符号链接')
         if not source.exists():
             raise FileNotFoundError(f'snapshot source does not exist: {source}')
-        if source.is_dir() and any(item.is_symlink() for item in source.rglob('*')):
+        if source.is_dir() and any(item.is_symlink() or item.is_junction() for item in source.rglob('*')):
             raise ValueError('snapshot directories cannot contain symbolic links')
         destination.parent.mkdir(parents=True, exist_ok=True)
         if source.is_file():

@@ -487,3 +487,185 @@ def test_terminal_saga_cleanup_failure_leaves_conversation_unchanged() -> None:
         assert terminal.is_dir()
     finally:
         temporary.cleanup()
+
+
+def test_snapshot_integrity_failure_does_not_overwrite_live_document() -> None:
+    temporary, library, manager, repository, service = _fixture()
+    try:
+        document = library / "note.md"
+        document.write_text("before", encoding="utf-8")
+        group = manager.create_operation_group("conversation")
+        operation = _modify(manager, group, "note.md", "after")
+        manager.complete_operation_group(group)
+        manifest = manager.get_group_manifest(group)
+        snapshot = manager.backup_dir / group / "before" / manifest["operations"][operation]["snapshot"]
+        snapshot.write_text("broken", encoding="utf-8")
+        original_messages = [
+            {"role": "system", "content": "system"},
+            {"role": "user", "content": "remove"},
+            _tool_message(group, operation),
+        ]
+        _save_conversation(repository, original_messages)
+
+        result = service.truncate("conversation", 0, True)
+        assert result["committed"] is False
+        assert document.read_text(encoding="utf-8") == "after"
+        assert repository.get("conversation")["messages"] == original_messages
+        assert manager.get_group_manifest(group)["operations"][operation]["rollback_error"] == "before_state_unverifiable"
+    finally:
+        temporary.cleanup()
+
+
+@pytest.mark.parametrize("interruption", ["new_edit", "missing_snapshot"])
+def test_compensation_preserves_live_state_and_retains_evidence(interruption) -> None:
+    temporary, library, manager, repository, service = _fixture()
+    try:
+        document = library / "note.md"
+        document.write_text("before", encoding="utf-8")
+        group = manager.create_operation_group("conversation")
+        operation = _modify(manager, group, "note.md", "after")
+        manager.complete_operation_group(group)
+        original_messages = [
+            {"role": "system", "content": "system"},
+            {"role": "user", "content": "remove"},
+            _tool_message(group, operation),
+        ]
+        _save_conversation(repository, original_messages)
+
+        def fail_save(_value):
+            if interruption == "new_edit":
+                document.write_text("new user edit", encoding="utf-8")
+            else:
+                snapshot = next((manager.backup_dir / "conversation-sagas").glob("*/snapshots/*"))
+                snapshot.unlink()
+            raise OSError("injected storage interruption")
+
+        with mock.patch.object(repository, "save", side_effect=fail_save), pytest.raises(OSError):
+            service.truncate("conversation", 0, True)
+        expected_live = "new user edit" if interruption == "new_edit" else "before"
+        assert document.read_text(encoding="utf-8") == expected_live
+        assert repository.get("conversation")["messages"] == original_messages
+        record = _latest_saga(manager)
+        assert record["stage"] == "compensation_failed"
+        for _ in range(2):
+            with pytest.raises(Problem) as error:
+                service.rollback_sagas.recover(repository, "conversation")
+            assert error.value.code == "conversation_saga_recovery_failed"
+            assert document.read_text(encoding="utf-8") == expected_live
+        manager.cleanup(max_bytes=1)
+        assert manager.get_group_manifest(group) is not None
+        status = service.rollback_sagas.recovery_status(record["id"])
+        assert status["recovery_required"] is True
+        assert status["integrity"] == ("invalid" if interruption == "missing_snapshot" else "verified")
+    finally:
+        temporary.cleanup()
+
+
+def test_saga_quota_is_reserved_before_any_live_change() -> None:
+    temporary, library, manager, repository, service = _fixture()
+    try:
+        document = library / "note.md"
+        document.write_text("before", encoding="utf-8")
+        group = manager.create_operation_group("conversation")
+        operation = _modify(manager, group, "note.md", "after")
+        manager.complete_operation_group(group)
+        messages = [
+            {"role": "system", "content": "system"},
+            {"role": "user", "content": "remove"},
+            _tool_message(group, operation),
+        ]
+        _save_conversation(repository, messages)
+        manager.max_bytes = manager.quota_usage()["total_bytes"]
+        with pytest.raises(Problem) as error:
+            service.truncate("conversation", 0, True)
+        assert error.value.code == "conversation_rollback_capacity"
+        assert document.read_text(encoding="utf-8") == "after"
+        assert repository.get("conversation")["messages"] == messages
+        assert manager.quota_usage()["saga_bytes"] == 0
+    finally:
+        temporary.cleanup()
+
+
+def test_legacy_missing_index_never_expands_to_the_entire_group() -> None:
+    temporary, library, manager, repository, service = _fixture()
+    try:
+        group = manager.create_operation_group("conversation")
+        for name in ("one.md", "two.md"):
+            (library / name).write_text("before", encoding="utf-8")
+            _modify(manager, group, name, "after")
+        manager.complete_operation_group(group)
+        messages = [
+            {"role": "system", "content": "system"},
+            {"role": "user", "content": "keep"},
+            _tool_message(group, 0),
+            {"role": "user", "content": "remove"},
+            {"role": "tool", "content": "old metadata", "_tool_meta": {"backup_group_id": group}},
+        ]
+        _save_conversation(repository, messages)
+        result = service.truncate("conversation", 1, True)
+        assert result["committed"] is False
+        assert repository.get("conversation")["messages"] == messages
+        assert (library / "one.md").read_text(encoding="utf-8") == "after"
+        assert (library / "two.md").read_text(encoding="utf-8") == "after"
+    finally:
+        temporary.cleanup()
+
+
+def test_active_move_compensation_does_not_overwrite_recreated_source() -> None:
+    temporary, library, manager, _, _ = _fixture()
+    try:
+        source = library / "source.md"
+        destination = library / "destination.md"
+        source.write_text("original", encoding="utf-8")
+        group = manager.create_operation_group("conversation")
+        index = manager.backup_before_modify(
+            group, "move_item", source.name, target_path=destination.name
+        )
+        source.rename(destination)
+        manager.backup_after_modify(group, index, destination.name)
+        source.write_text("new source", encoding="utf-8")
+        ok, _ = manager.compensate_active_operation(
+            group, index, observed_path=destination.name, require_after_match=True
+        )
+        assert not ok
+        assert source.read_text(encoding="utf-8") == "new source"
+        assert destination.read_text(encoding="utf-8") == "original"
+        operation = manager.get_group_manifest(group)["operations"][index]
+        assert operation["command_state"] == "recovery_required"
+    finally:
+        temporary.cleanup()
+
+
+def test_truncate_reconciles_retained_approval_after_rollback_of_later_resolution() -> None:
+    temporary, library, manager, repository, service = _fixture()
+    try:
+        target = library / "note.md"
+        target.write_text("before", encoding="utf-8")
+        group = manager.create_operation_group("conversation")
+        index = _modify(manager, group, target.name, "after")
+        manager.complete_operation_group(group)
+        approval = {"id": "proposal", "status": "approved", "target": target.name}
+        origin = {"role": "tool", "content": "proposal", "_tool_meta": {
+            "approval": approval.copy(), "status": "waiting_approval",
+        }}
+        resolution = _tool_message(group, index)
+        resolution["_tool_meta"]["approval"] = approval.copy()
+        resolution["_tool_meta"]["resolved_approval_id"] = "proposal"
+        _save_conversation(repository, [
+            {"role": "system", "content": "system"},
+            {"role": "user", "content": "keep"}, origin,
+            {"role": "user", "content": "remove"}, resolution,
+        ])
+        value = repository.get("conversation")
+        value["_proposals"] = {"proposal": {"decision": "approve"}, "removed": {"decision": "approve"}}
+        repository.save(value)
+
+        assert service.truncate("conversation", 1, True)["committed"] is True
+        assert target.read_text(encoding="utf-8") == "before"
+        retained = repository.get("conversation")
+        assert set(retained["_proposals"]) == {"proposal"}
+        metadata = retained["messages"][2]["_tool_meta"]
+        assert metadata["status"] == "rolled_back"
+        assert metadata["approval"]["status"] == "approved"
+    finally:
+        temporary.cleanup()

@@ -42,6 +42,16 @@ class DocumentConflict(DocumentError):
     status_code = 409
 
 
+class DocumentPreconditionFailed(DocumentConflict):
+    code = "document_precondition_failed"
+    status_code = 412
+
+
+class DocumentPreconditionRequired(DocumentError):
+    code = "document_precondition_required"
+    status_code = 428
+
+
 class DocumentCapacityExceeded(DocumentError):
     code = "document_capacity_exceeded"
     status_code = 413

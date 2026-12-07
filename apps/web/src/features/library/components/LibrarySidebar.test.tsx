@@ -167,7 +167,7 @@ describe('LibrarySidebar upload lifecycle', () => {
     await user.click(screen.getByRole('button', { name: 'Guide.md — More actions' }));
     await user.click(screen.getByRole('menuitem', { name: 'Move' }));
 
-    const dialog = screen.getByRole('dialog', { name: 'Move' });
+    const dialog = await screen.findByRole('dialog', { name: 'Move' });
     const tree = await within(dialog).findByRole('tree', { name: 'Destination' });
     const root = within(tree).getByRole('treeitem', { name: 'Root' });
     const docs = within(tree).getByRole('treeitem', { name: 'docs' });
@@ -179,7 +179,7 @@ describe('LibrarySidebar upload lifecycle', () => {
     await user.click(docs);
     expect(docs).toHaveAttribute('aria-selected', 'true');
     expect(within(dialog).getByText('/docs')).toBeInTheDocument();
-    expect(within(dialog).getByRole('button', { name: 'Move' })).toBeEnabled();
+    await waitFor(() => expect(within(dialog).getByRole('button', { name: 'Move' })).toBeEnabled());
   });
 
   it('keeps a source folder and its descendants visible for explanation but never selectable', async () => {
@@ -198,7 +198,7 @@ describe('LibrarySidebar upload lifecycle', () => {
 
     await user.click(screen.getByRole('button', { name: 'docs — More actions' }));
     await user.click(screen.getByRole('menuitem', { name: 'Move' }));
-    const dialog = screen.getByRole('dialog', { name: 'Move' });
+    const dialog = await screen.findByRole('dialog', { name: 'Move' });
     const tree = await within(dialog).findByRole('tree', { name: 'Destination' });
     const source = within(tree).getByRole('treeitem', { name: 'docs' });
 
@@ -212,7 +212,7 @@ describe('LibrarySidebar upload lifecycle', () => {
     expect(within(dialog).getByRole('button', { name: 'Move' })).toBeDisabled();
 
     await user.click(within(tree).getByRole('treeitem', { name: 'other' }));
-    expect(within(dialog).getByRole('button', { name: 'Move' })).toBeEnabled();
+    await waitFor(() => expect(within(dialog).getByRole('button', { name: 'Move' })).toBeEnabled());
   });
 
   it('keeps move confirmation unavailable when destinations cannot be loaded', async () => {
@@ -230,7 +230,7 @@ describe('LibrarySidebar upload lifecycle', () => {
     await user.click(screen.getByRole('button', { name: 'Guide.md — More actions' }));
     await user.click(screen.getByRole('menuitem', { name: 'Move' }));
 
-    const dialog = screen.getByRole('dialog', { name: 'Move' });
+    const dialog = await screen.findByRole('dialog', { name: 'Move' });
     expect(await within(dialog).findByRole('alert')).toHaveTextContent('Destinations are temporarily unavailable.');
     expect(within(dialog).getByRole('button', { name: 'Retry' })).toBeInTheDocument();
     expect(within(dialog).getByRole('button', { name: 'Move' })).toBeDisabled();
@@ -243,7 +243,9 @@ describe('LibrarySidebar upload lifecycle', () => {
     let moveRequests = 0;
     server.use(http.post('http://localhost/api/v1/documents/move', async ({ request }) => {
       moveRequests += 1;
-      const body = await request.json() as { source: string; target: string };
+      const body = await request.json() as { source: string; target: string; expectedState: string; expectedTargetState: string };
+      expect(body.expectedState).toBe('state-v1');
+      expect(body.expectedTargetState).toBe('target-v1');
       return HttpResponse.json({
         success: true,
         old_path: body.source,
@@ -256,19 +258,52 @@ describe('LibrarySidebar upload lifecycle', () => {
 
     await user.click(screen.getByRole('button', { name: 'Guide.md — More actions' }));
     await user.click(screen.getByRole('menuitem', { name: 'Move' }));
-    const dialog = screen.getByRole('dialog', { name: 'Move' });
-    await user.click(await within(dialog).findByRole('treeitem', { name: 'docs' }));
-    await user.click(within(dialog).getByRole('button', { name: 'Move' }));
-
-    await waitFor(() => expect(within(dialog).getByRole('button', { name: 'Saving…' })).toBeDisabled());
-    expect(within(dialog).getByRole('button', { name: 'Cancel' })).toBeDisabled();
-    expect(within(dialog).getByRole('button', { name: 'Close' })).toBeDisabled();
+    await waitFor(() => expect(onBeforeItemChange).toHaveBeenCalledWith('Guide.md'));
+    expect(screen.queryByRole('dialog', { name: 'Move' })).not.toBeInTheDocument();
     expect(moveRequests).toBe(0);
 
     releaseFlush(true);
+    const dialog = await screen.findByRole('dialog', { name: 'Move' });
+    await user.click(await within(dialog).findByRole('treeitem', { name: 'docs' }));
+    await waitFor(() => expect(within(dialog).getByRole('button', { name: 'Move' })).toBeEnabled());
+    await user.click(within(dialog).getByRole('button', { name: 'Move' }));
     await waitFor(() => expect(moveRequests).toBe(1));
     await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Move' })).not.toBeInTheDocument());
     expect(onBeforeItemChange).toHaveBeenCalledWith('Guide.md');
+  });
+
+  it('restores a specified recycle-bin item and refreshes the list', async () => {
+    let items = [{ id: 'trash-1', original_path: 'docs/Deleted.md', item_type: 'file', deleted_at: '2026-01-01T12:00:00', size: 12 }];
+    server.use(http.get('http://localhost/api/v1/documents/trash', () => HttpResponse.json({ items })),
+      http.post('http://localhost/api/v1/documents/trash/restore', async ({ request }) => {
+        expect(await request.json()).toEqual({ trashId: 'trash-1' });
+        items = [];
+        return HttpResponse.json({ success: true, path: 'docs/Deleted.md' });
+      }));
+    const user = userEvent.setup();
+    renderApp(<LibrarySidebar {...props} />);
+    await user.click(screen.getByRole('button', { name: 'Recycle bin' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Recycle bin' });
+    expect(await within(dialog).findByText('docs/Deleted.md')).toBeVisible();
+    await user.click(within(dialog).getByRole('button', { name: 'Restore docs/Deleted.md' }));
+    expect(await within(dialog).findByText('The recycle bin is empty')).toBeVisible();
+  });
+
+  it('switches search between names and document content explicitly', async () => {
+    const requestedScopes: string[] = [];
+    server.use(http.get('http://localhost/api/v1/documents/search', ({ request }) => {
+      const scope = new URL(request.url).searchParams.get('scope') ?? '';
+      requestedScopes.push(scope);
+      return HttpResponse.json({ query: 'unique', items: scope === 'content' ? [{ name: 'Guide.md', path: 'Guide.md', type: 'file' }] : [], total: scope === 'content' ? 1 : 0, truncated: false });
+    }));
+    const user = userEvent.setup();
+    renderApp(<LibrarySidebar {...props} />);
+    await user.type(screen.getByRole('searchbox'), 'unique');
+    await screen.findByText('No matching files or folders');
+    await user.selectOptions(screen.getByLabelText('Search scope'), 'content');
+    expect(await screen.findByText('Guide.md', { selector: 'strong' })).toBeVisible();
+    expect(requestedScopes).toContain('names');
+    expect(requestedScopes).toContain('content');
   });
 
   it('cannot dismiss an in-flight library mutation with Escape, backdrop, or close controls', async () => {

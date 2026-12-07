@@ -12,17 +12,20 @@ def _post_chat(
     run_id: str,
     request_id: str = "req-stream-limit",
     allow_write_tools: bool = False,
+    writable_directories: list[str] | None = None,
+    message: str = "bounded stream",
 ):
     return client.post(
         "/api/v1/agent/chat",
         headers={"X-Request-ID": request_id},
         json={
-            "message": "bounded stream",
+            "message": message,
             "run_id": run_id,
             "provider": "deepseek",
             "model": "deepseek-v4-flash",
             "api_key": "memory-only-key",
             "allow_write_tools": allow_write_tools,
+            "writable_directories": writable_directories or [],
         },
     )
 
@@ -187,6 +190,8 @@ def test_minimum_valid_tool_result_budget_emits_rollback_handle_after_mutation()
             client,
             run_id="run-tight-tool-result-envelope",
             allow_write_tools=True,
+            writable_directories=[""],
+            message="Create bounded.md",
         )
 
         assert response.status_code == 200

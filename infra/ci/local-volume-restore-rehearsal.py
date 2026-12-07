@@ -483,12 +483,21 @@ def main() -> int:
                 "/api/v1/documents/files",
                 payload={"path": "", "name": name, "content": content},
             )
+        trash_state = request_json(
+            source_url,
+            token,
+            "GET",
+            "/api/v1/documents/state?"
+            + urllib.parse.urlencode({"path": "trash-restore-proof.md"}),
+        )
         request_json(
             source_url,
             token,
             "DELETE",
             "/api/v1/documents?"
-            + urllib.parse.urlencode({"path": "trash-restore-proof.md"}),
+            + urllib.parse.urlencode({
+                "path": "trash-restore-proof.md", "expectedState": trash_state["state"],
+            }),
         )
 
         seed_code = r'''

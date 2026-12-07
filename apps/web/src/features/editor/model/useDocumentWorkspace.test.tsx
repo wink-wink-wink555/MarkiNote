@@ -372,4 +372,61 @@ describe('useDocumentWorkspace', () => {
     expect(result.current.title).toBe('Other.md');
     expect(result.current.error).toContain('temporarily unavailable');
   });
+
+  it('preserves a local draft when a confirmed disk reload fails', async () => {
+    const { result } = renderHook(() => useDocumentWorkspace('Guide.md'), { wrapper });
+    await waitFor(() => expect(result.current.source).not.toBe(''));
+    act(() => result.current.setSource('# Do not lose this'));
+    server.use(http.get('http://localhost/api/v1/documents/content', () => HttpResponse.json({ detail: 'Unavailable', code: 'document_unavailable' }, { status: 503 })));
+    await act(async () => expect(await result.current.reloadFromDisk()).toBe(false));
+    expect(result.current.source).toBe('# Do not lose this');
+    expect(result.current.dirty).toBe(true);
+    expect(result.current.loadFailed).toBe(false);
+  });
+
+  it('submits only the disk version actually reviewed and retains the draft after another conflict', async () => {
+    let disk = { content: '# Disk 2', version: 'v2' };
+    const attempted: Record<string, unknown>[] = [];
+    const { result } = renderHook(() => useDocumentWorkspace('Guide.md'), { wrapper });
+    await waitFor(() => expect(result.current.source).not.toBe(''));
+    act(() => result.current.setSource('# Merged draft'));
+    server.use(http.get('http://localhost/api/v1/documents/content', () => HttpResponse.json({ path: 'Guide.md', filename: 'Guide.md', size: disk.content.length, ...disk })),
+      http.put('http://localhost/api/v1/documents/content', async ({ request }) => {
+        attempted.push(await request.json() as Record<string, unknown>);
+        if (attempted.length === 1) {
+          disk = { content: '# Disk 3', version: 'v3' };
+          return HttpResponse.json({ detail: 'Stale revision', code: 'document_version_conflict' }, { status: 409 });
+        }
+        return HttpResponse.json({ success: true, version: 'v4' });
+      }));
+    await act(async () => result.current.refreshExternal());
+    await act(async () => expect(await result.current.save()).toBe(false));
+    expect(attempted).toHaveLength(0);
+    await act(async () => expect(await result.current.saveReviewedDraft()).toBe(false));
+    expect(attempted[0]).toMatchObject({ expectedVersion: 'v2', content: '# Merged draft' });
+    expect(result.current.conflict?.diskVersion).toBe('v3');
+    expect(result.current.source).toBe('# Merged draft');
+    await act(async () => expect(await result.current.saveReviewedDraft()).toBe(true));
+    expect(attempted[1]).toMatchObject({ expectedVersion: 'v3', content: '# Merged draft' });
+    expect(result.current.dirty).toBe(false);
+  });
+
+  it('notices content versions with identical mtimes and preserves a missing-file draft', async () => {
+    let version = 'v1';
+    let content = '# Initial';
+    server.use(http.get('http://localhost/api/v1/documents/changes', () => HttpResponse.json({ dir_mtime: 1, file_mtime: version === '' ? 0 : 1, version: version || null })),
+      http.get('http://localhost/api/v1/documents/content', () => version ? HttpResponse.json({ path: 'Guide.md', filename: 'Guide.md', content, version, size: content.length }) : HttpResponse.json({ detail: 'Missing', code: 'document_not_found' }, { status: 404 })));
+    const { result } = renderHook(() => useDocumentWorkspace('Guide.md'), { wrapper });
+    await waitFor(() => expect(result.current.source).toBe('# Initial'));
+    version = 'v2'; content = '# Updated without mtime change';
+    // Visibility reconciliation uses the same polling path without a real four-second delay.
+    act(() => { document.dispatchEvent(new Event('visibilitychange')); });
+    await waitFor(() => expect(result.current.source).toBe(content));
+    act(() => result.current.setSource('# Preserve draft'));
+    version = '';
+    act(() => { document.dispatchEvent(new Event('visibilitychange')); });
+    await waitFor(() => expect(result.current.missing).toBe(true));
+    expect(result.current.source).toBe('# Preserve draft');
+    await act(async () => expect(await result.current.save()).toBe(false));
+  });
 });

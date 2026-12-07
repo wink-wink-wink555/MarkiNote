@@ -22,6 +22,7 @@ describe('versioned UI preferences', () => {
       splitRatio: 0.65,
       aiProvider: 'deepseek',
       aiModel: 'deepseek-v4-flash',
+      aiReplyLanguage: 'en',
       readingFontSize: 99,
       editorFontSize: 1,
       readingLineHeight: 1.77,
@@ -41,6 +42,7 @@ describe('versioned UI preferences', () => {
       splitRatio: 0.65,
       aiProvider: 'deepseek',
       aiModel: 'deepseek-v4-flash',
+      aiReplyLanguage: 'en',
       readingFontSize: 20,
       editorFontSize: 12,
       readingLineHeight: 1.78,
@@ -95,6 +97,7 @@ describe('versioned UI preferences', () => {
       splitRatio: 0.6,
       aiProvider: 'openai',
       aiModel: 'gpt-test',
+      aiReplyLanguage: 'auto',
       readingFontSize: 15,
       editorFontSize: 14,
       readingLineHeight: 1.68,
@@ -186,6 +189,12 @@ describe('versioned UI preferences', () => {
       readingLineHeight: 1.78,
       readingWidth: 64,
     });
+  });
+
+  it('persists reply language independently of interface language and normalizes unsupported settings', () => {
+    expect(updateUiPreferences({ language: 'zh-CN', aiReplyLanguage: 'en' })).toMatchObject({ language: 'zh-CN', aiReplyLanguage: 'en' });
+    expect(updateUiPreferences({ language: 'fr' })).toMatchObject({ language: 'fr', aiReplyLanguage: 'en' });
+    expect(updateUiPreferences({ aiReplyLanguage: 'unsupported' as 'auto' }).aiReplyLanguage).toBe('auto');
   });
 
   it('falls back safely when browser storage is unavailable', () => {

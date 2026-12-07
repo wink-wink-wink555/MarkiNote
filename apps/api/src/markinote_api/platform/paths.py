@@ -54,8 +54,8 @@ def resolve_under_root(
     cursor = root_path
     for part in normalized.split('/') if normalized else ():
         cursor = cursor / part
-        if cursor.is_symlink():
-            raise PathValidationError('禁止访问符号链接路径')
+        if cursor.is_symlink() or cursor.is_junction():
+            raise PathValidationError('禁止访问链接路径')
     candidate = lexical_candidate.resolve(strict=False)
 
     try:

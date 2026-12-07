@@ -12,6 +12,7 @@ from markinote_api.modules.documents.errors import (
     DocumentCapacityExceeded,
     DocumentConflict,
     DocumentPathError,
+    DocumentPreconditionRequired,
 )
 from markinote_api.modules.documents.service import DocumentService
 from markinote_api.modules.documents.storage import LocalDocumentStorage
@@ -52,20 +53,31 @@ class DocumentServiceTestCase(unittest.TestCase):
             )
         self.assertEqual(self.service.read("note.md")["content"], "v2")
 
-    def test_concurrent_saves_are_atomic_and_never_mix_buffers(self):
+    def test_concurrent_saves_have_one_winner_and_never_mix_buffers(self):
         self.service.create_file("", "note.md", "seed")
+        version = self.service.read("note.md")["version"]
         barrier = threading.Barrier(8)
         buffers = [f"writer-{index}:" + chr(65 + index) * 200_000 for index in range(8)]
 
-        def save(buffer: str) -> None:
+        def save(buffer: str) -> bool:
             barrier.wait()
-            self.service.save("note.md", buffer)
+            try:
+                self.service.save("note.md", buffer, expected_version=version)
+            except DocumentConflict:
+                return False
+            return True
 
         with ThreadPoolExecutor(max_workers=8) as executor:
-            list(executor.map(save, buffers))
+            self.assertEqual(sum(executor.map(save, buffers)), 1)
 
         persisted = self.service.read("note.md")["content"]
         self.assertIn(persisted, buffers)
+
+    def test_save_requires_baseline(self):
+        self.service.create_file("", "note.md", "seed")
+        with self.assertRaises(DocumentPreconditionRequired):
+            self.service.save("note.md", "blind")
+        self.assertEqual(self.service.read("note.md")["content"], "seed")
 
     def test_concurrent_create_has_exactly_one_winner(self):
         barrier = threading.Barrier(6)

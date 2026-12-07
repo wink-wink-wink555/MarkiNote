@@ -1,0 +1,1012 @@
+{
+  "asyncapi": "2.6.0",
+  "channels": {
+    "/api/v1/agent/chat": {
+      "subscribe": {
+        "message": {
+          "oneOf": [
+            {
+              "$ref": "#/components/messages/conversation_id"
+            },
+            {
+              "$ref": "#/components/messages/done"
+            },
+            {
+              "$ref": "#/components/messages/error"
+            },
+            {
+              "$ref": "#/components/messages/title_generated"
+            },
+            {
+              "$ref": "#/components/messages/token"
+            },
+            {
+              "$ref": "#/components/messages/tool_call"
+            },
+            {
+              "$ref": "#/components/messages/tool_result"
+            }
+          ]
+        },
+        "operationId": "receiveAgentEvents"
+      }
+    }
+  },
+  "components": {
+    "messages": {
+      "conversation_id": {
+        "name": "conversation_id",
+        "payload": {
+          "$ref": "#/components/schemas/ConversationIdAgentEvent"
+        }
+      },
+      "done": {
+        "name": "done",
+        "payload": {
+          "$ref": "#/components/schemas/DoneAgentEvent"
+        }
+      },
+      "error": {
+        "name": "error",
+        "payload": {
+          "$ref": "#/components/schemas/ErrorAgentEvent"
+        }
+      },
+      "title_generated": {
+        "name": "title_generated",
+        "payload": {
+          "$ref": "#/components/schemas/TitleAgentEvent"
+        }
+      },
+      "token": {
+        "name": "token",
+        "payload": {
+          "$ref": "#/components/schemas/TokenAgentEvent"
+        }
+      },
+      "tool_call": {
+        "name": "tool_call",
+        "payload": {
+          "$ref": "#/components/schemas/ToolCallAgentEvent"
+        }
+      },
+      "tool_result": {
+        "name": "tool_result",
+        "payload": {
+          "$ref": "#/components/schemas/ToolResultAgentEvent"
+        }
+      }
+    },
+    "schemas": {
+      "ConversationIdAgentEvent": {
+        "properties": {
+          "data": {
+            "$ref": "#/components/schemas/ConversationIdEventData"
+          },
+          "runId": {
+            "title": "Runid",
+            "type": "string"
+          },
+          "schemaVersion": {
+            "default": 1,
+            "title": "Schemaversion",
+            "type": "integer"
+          },
+          "sequence": {
+            "title": "Sequence",
+            "type": "integer"
+          },
+          "type": {
+            "const": "conversation_id",
+            "title": "Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "runId",
+          "sequence",
+          "type",
+          "data"
+        ],
+        "title": "ConversationIdAgentEvent",
+        "type": "object"
+      },
+      "ConversationIdEventData": {
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "message_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Message Id"
+          },
+          "message_kind": {
+            "anyOf": [
+              {
+                "enum": [
+                  "message",
+                  "approval_decision"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Message Kind"
+          },
+          "revision": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Revision"
+          },
+          "scope": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TurnScope"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "title": "ConversationIdEventData",
+        "type": "object"
+      },
+      "DoneAgentEvent": {
+        "properties": {
+          "data": {
+            "$ref": "#/components/schemas/DoneEventData"
+          },
+          "runId": {
+            "title": "Runid",
+            "type": "string"
+          },
+          "schemaVersion": {
+            "default": 1,
+            "title": "Schemaversion",
+            "type": "integer"
+          },
+          "sequence": {
+            "title": "Sequence",
+            "type": "integer"
+          },
+          "type": {
+            "const": "done",
+            "title": "Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "runId",
+          "sequence",
+          "type",
+          "data"
+        ],
+        "title": "DoneAgentEvent",
+        "type": "object"
+      },
+      "DoneEventData": {
+        "properties": {
+          "conversation_id": {
+            "title": "Conversation Id",
+            "type": "string"
+          },
+          "message_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Message Id"
+          },
+          "message_kind": {
+            "anyOf": [
+              {
+                "enum": [
+                  "message",
+                  "approval_decision"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Message Kind"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          },
+          "revision": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Revision"
+          },
+          "scope": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TurnScope"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "state": {
+            "default": "completed",
+            "enum": [
+              "completed",
+              "waiting_approval",
+              "waiting_input"
+            ],
+            "title": "State",
+            "type": "string"
+          },
+          "workflow_changed": {
+            "default": false,
+            "title": "Workflow Changed",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "conversation_id"
+        ],
+        "title": "DoneEventData",
+        "type": "object"
+      },
+      "ErrorAgentEvent": {
+        "properties": {
+          "data": {
+            "$ref": "#/components/schemas/ErrorEventData"
+          },
+          "runId": {
+            "title": "Runid",
+            "type": "string"
+          },
+          "schemaVersion": {
+            "default": 1,
+            "title": "Schemaversion",
+            "type": "integer"
+          },
+          "sequence": {
+            "title": "Sequence",
+            "type": "integer"
+          },
+          "type": {
+            "const": "error",
+            "title": "Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "runId",
+          "sequence",
+          "type",
+          "data"
+        ],
+        "title": "ErrorAgentEvent",
+        "type": "object"
+      },
+      "ErrorEventData": {
+        "properties": {
+          "code": {
+            "pattern": "^[a-z][a-z0-9_]{0,63}$",
+            "title": "Code",
+            "type": "string"
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message"
+        ],
+        "title": "ErrorEventData",
+        "type": "object"
+      },
+      "TitleAgentEvent": {
+        "properties": {
+          "data": {
+            "$ref": "#/components/schemas/TitleEventData"
+          },
+          "runId": {
+            "title": "Runid",
+            "type": "string"
+          },
+          "schemaVersion": {
+            "default": 1,
+            "title": "Schemaversion",
+            "type": "integer"
+          },
+          "sequence": {
+            "title": "Sequence",
+            "type": "integer"
+          },
+          "type": {
+            "const": "title_generated",
+            "title": "Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "runId",
+          "sequence",
+          "type",
+          "data"
+        ],
+        "title": "TitleAgentEvent",
+        "type": "object"
+      },
+      "TitleEventData": {
+        "properties": {
+          "title": {
+            "title": "Title",
+            "type": "string"
+          }
+        },
+        "required": [
+          "title"
+        ],
+        "title": "TitleEventData",
+        "type": "object"
+      },
+      "TokenAgentEvent": {
+        "properties": {
+          "data": {
+            "$ref": "#/components/schemas/TokenEventData"
+          },
+          "runId": {
+            "title": "Runid",
+            "type": "string"
+          },
+          "schemaVersion": {
+            "default": 1,
+            "title": "Schemaversion",
+            "type": "integer"
+          },
+          "sequence": {
+            "title": "Sequence",
+            "type": "integer"
+          },
+          "type": {
+            "const": "token",
+            "title": "Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "runId",
+          "sequence",
+          "type",
+          "data"
+        ],
+        "title": "TokenAgentEvent",
+        "type": "object"
+      },
+      "TokenEventData": {
+        "properties": {
+          "content": {
+            "title": "Content",
+            "type": "string"
+          }
+        },
+        "required": [
+          "content"
+        ],
+        "title": "TokenEventData",
+        "type": "object"
+      },
+      "ToolApprovalData": {
+        "properties": {
+          "destination": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Destination"
+          },
+          "expires_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expires At"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "preview": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Preview"
+          },
+          "preview_length": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Preview Length"
+          },
+          "preview_truncated": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Preview Truncated"
+          },
+          "reason": {
+            "default": "unselected_resource",
+            "enum": [
+              "unselected_resource",
+              "external_content",
+              "batch_review"
+            ],
+            "title": "Reason",
+            "type": "string"
+          },
+          "requested_review": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Requested Review"
+          },
+          "source": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source"
+          },
+          "status": {
+            "enum": [
+              "pending",
+              "processing",
+              "approved",
+              "denied",
+              "failed",
+              "expired",
+              "recovery_required"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "target": {
+            "title": "Target",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "status",
+          "target"
+        ],
+        "title": "ToolApprovalData",
+        "type": "object"
+      },
+      "ToolCallAgentEvent": {
+        "properties": {
+          "data": {
+            "$ref": "#/components/schemas/ToolCallEventData"
+          },
+          "runId": {
+            "title": "Runid",
+            "type": "string"
+          },
+          "schemaVersion": {
+            "default": 1,
+            "title": "Schemaversion",
+            "type": "integer"
+          },
+          "sequence": {
+            "title": "Sequence",
+            "type": "integer"
+          },
+          "type": {
+            "const": "tool_call",
+            "title": "Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "runId",
+          "sequence",
+          "type",
+          "data"
+        ],
+        "title": "ToolCallAgentEvent",
+        "type": "object"
+      },
+      "ToolCallEventData": {
+        "properties": {
+          "args": {
+            "additionalProperties": true,
+            "title": "Args",
+            "type": "object"
+          },
+          "call_id": {
+            "title": "Call Id",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "call_id",
+          "name",
+          "args"
+        ],
+        "title": "ToolCallEventData",
+        "type": "object"
+      },
+      "ToolResultAgentEvent": {
+        "properties": {
+          "data": {
+            "$ref": "#/components/schemas/ToolResultEventData"
+          },
+          "runId": {
+            "title": "Runid",
+            "type": "string"
+          },
+          "schemaVersion": {
+            "default": 1,
+            "title": "Schemaversion",
+            "type": "integer"
+          },
+          "sequence": {
+            "title": "Sequence",
+            "type": "integer"
+          },
+          "type": {
+            "const": "tool_result",
+            "title": "Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "runId",
+          "sequence",
+          "type",
+          "data"
+        ],
+        "title": "ToolResultAgentEvent",
+        "type": "object"
+      },
+      "ToolResultEventData": {
+        "properties": {
+          "approval": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ToolApprovalData"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "args": {
+            "additionalProperties": true,
+            "title": "Args",
+            "type": "object"
+          },
+          "backup_group_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Backup Group Id"
+          },
+          "backup_info": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Backup Info"
+          },
+          "call_id": {
+            "title": "Call Id",
+            "type": "string"
+          },
+          "code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Code"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "resolved_approval_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Resolved Approval Id"
+          },
+          "result": {
+            "title": "Result",
+            "type": "string"
+          },
+          "status": {
+            "anyOf": [
+              {
+                "enum": [
+                  "succeeded",
+                  "failed",
+                  "waiting_approval",
+                  "waiting_input",
+                  "denied",
+                  "recovery_required",
+                  "cancelled",
+                  "rolled_back"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Status"
+          }
+        },
+        "required": [
+          "call_id",
+          "name",
+          "args",
+          "result"
+        ],
+        "title": "ToolResultEventData",
+        "type": "object"
+      },
+      "TurnScope": {
+        "properties": {
+          "approval_decision": {
+            "anyOf": [
+              {
+                "enum": [
+                  "approve",
+                  "deny"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Approval Decision"
+          },
+          "approval_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Approval Id"
+          },
+          "editable_files": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Editable Files",
+            "type": "array"
+          },
+          "fresh_context": {
+            "title": "Fresh Context",
+            "type": "boolean"
+          },
+          "intent": {
+            "title": "Intent",
+            "type": "string"
+          },
+          "intent_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Intent Reason"
+          },
+          "language": {
+            "anyOf": [
+              {
+                "enum": [
+                  "zh-CN",
+                  "en",
+                  "fr",
+                  "ja"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Language"
+          },
+          "one_time_authorization": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "One Time Authorization"
+          },
+          "origin_run_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Origin Run Id"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          },
+          "reply_language": {
+            "anyOf": [
+              {
+                "enum": [
+                  "zh-CN",
+                  "en",
+                  "fr",
+                  "ja"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reply Language"
+          },
+          "requested_intent": {
+            "anyOf": [
+              {
+                "enum": [
+                  "auto",
+                  "ask",
+                  "edit",
+                  "review"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Requested Intent"
+          },
+          "run_id": {
+            "title": "Run Id",
+            "type": "string"
+          },
+          "selected_target": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Selected Target"
+          },
+          "selection": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Selection"
+          },
+          "submitted_context": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Submitted Context"
+          },
+          "targets": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Targets",
+            "type": "array"
+          },
+          "task_action": {
+            "anyOf": [
+              {
+                "enum": [
+                  "resume",
+                  "cancel"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Task Action"
+          },
+          "task_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Task Id"
+          },
+          "writable_directories": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Writable Directories",
+            "type": "array"
+          },
+          "write_enabled": {
+            "title": "Write Enabled",
+            "type": "boolean"
+          },
+          "write_policy": {
+            "anyOf": [
+              {
+                "enum": [
+                  "read_only",
+                  "review_only",
+                  "authorized",
+                  "approval_decision"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Write Policy"
+          }
+        },
+        "required": [
+          "write_enabled",
+          "intent",
+          "editable_files",
+          "writable_directories",
+          "fresh_context",
+          "run_id"
+        ],
+        "title": "TurnScope",
+        "type": "object"
+      }
+    }
+  },
+  "info": {
+    "description": "Events from POST /api/v1/agent/chat. A done frame ends the connection; the tool result status identifies pending user decisions.",
+    "title": "MarkiNote Agent SSE",
+    "version": "1.0.0"
+  },
+  "servers": {
+    "local": {
+      "protocol": "http",
+      "url": "http://127.0.0.1:8000"
+    }
+  }
+}

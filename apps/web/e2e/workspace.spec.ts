@@ -1,4 +1,4 @@
-import { expect, test, type Page, type Route } from '@playwright/test';
+import { expect, test, type Locator, type Page, type Route } from '@playwright/test';
 import { readFileSync } from 'node:fs';
 import { marked } from 'marked';
 
@@ -85,6 +85,49 @@ async function mockApi(page: Page) {
 
 test.beforeEach(async ({ page }) => { await mockApi(page); await page.goto('/'); });
 
+test('preserves chat drafts and focus across settings, nested dialogs, and history', async ({ page }, testInfo) => {
+  await setEnglishPreferences(page);
+  const narrow = testInfo.project.name === 'mobile-chrome';
+  if (narrow) await page.setViewportSize({ width: 320, height: 568 });
+  const library = page.locator('#library-panel');
+  const recycle = await library.getByRole('button', { name: 'Recycle bin' }).boundingBox();
+  const refresh = await library.getByRole('button', { name: 'Refresh', exact: true }).boundingBox();
+  expect(recycle && refresh && recycle.x + recycle.width <= refresh.x + 1).toBeTruthy();
+  const search = library.getByRole('searchbox');
+  const top = (await search.boundingBox())!.y;
+  await search.fill('nested');
+  await expect(library.getByText('Nested Guide.md', { exact: true })).toBeVisible();
+  expect(Math.abs((await search.boundingBox())!.y - top)).toBeLessThanOrEqual(1);
+  await library.getByRole('button', { name: 'Clear search' }).click();
+  await expect(search).toBeFocused();
+  await page.locator('.ai-toggle').click();
+  const panel = page.locator('#ai-panel');
+  const more = panel.getByRole('button', { name: 'More AI actions' });
+  const field = panel.getByRole('textbox', { name: /Message the AI/ });
+  await field.fill('Keep my draft');
+  await more.click();
+  await page.getByRole('menuitem', { name: 'AI settings' }).click();
+  await expect(field).toBeHidden();
+  await panel.getByRole('checkbox', { name: /Allow this chat/ }).check();
+  const directories = panel.getByRole('button', { name: 'Choose writable folders' });
+  await directories.click();
+  await expect(page.locator('.modal-backdrop')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(directories).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(more).toBeFocused();
+  await expect(field).toHaveValue('Keep my draft');
+  await more.click();
+  await page.getByRole('menuitem', { name: 'History' }).click();
+  await panel.getByRole('button', { name: 'Close: History' }).click();
+  await expect(more).toBeFocused();
+  await expect(field).toHaveValue('Keep my draft');
+  if (narrow) {
+    await page.keyboard.press('Escape');
+    await expect(page.locator('.ai-toggle')).toHaveAttribute('aria-expanded', 'false');
+  }
+});
+
 test('searches across nested folders and opens the selected result', async ({ page }) => {
   const search = page.getByRole('searchbox', { name: /Search all files and folders|搜索全部文件与文件夹/ });
   await search.fill('nested');
@@ -129,6 +172,29 @@ test('opens, edits, previews, and saves a document', async ({ page }) => {
   expect(readFileSync(downloadedPath, 'utf8')).toBe('# Guide\n\nChanged content.');
 });
 
+async function checkAnimatedCollapse(toggle: Locator, slot: Locator, initialWidth: number) {
+  // Sample the browser's actual CSS transition at its midpoint. A fixed wall-clock
+  // delay can land before the first frame or after the last on a busy WebKit worker.
+  await slot.evaluate(node => {
+    const element = node as HTMLElement;
+    const sample = (event: TransitionEvent) => {
+      if (event.propertyName !== 'flex-basis' || event.target !== element) return;
+      element.removeEventListener('transitionrun', sample);
+      const animation = element.getAnimations().find(value => (value as CSSTransition).transitionProperty === 'flex-basis');
+      if (!animation?.effect) return;
+      animation.currentTime = Number(animation.effect.getComputedTiming().duration) / 2;
+      element.dataset.transitionWidth = String(element.getBoundingClientRect().width);
+    };
+    element.addEventListener('transitionrun', sample);
+  });
+  await toggle.click();
+  await expect.poll(() => slot.getAttribute('data-transition-width')).not.toBeNull();
+  const midpoint = Number(await slot.getAttribute('data-transition-width'));
+  expect(midpoint).toBeGreaterThan(0);
+  expect(midpoint).toBeLessThan(initialWidth);
+  await expect.poll(() => slot.evaluate(node => node.getBoundingClientRect().width)).toBeLessThan(1);
+}
+
 test('fills the viewport for a short document and keeps both docked panels usable', async ({ page }, testInfo) => {
   test.skip(testInfo.project.name === 'mobile-chrome', 'Docked side panels are a desktop layout.');
   await page.setViewportSize({ width: 1440, height: 900 });
@@ -139,31 +205,21 @@ test('fills the viewport for a short document and keeps both docked panels usabl
   await expect(page.locator('.markdown-body em')).toHaveCSS('font-style', 'italic');
   await expect(page.locator('.markdown-body del')).toHaveCSS('text-decoration-line', /line-through/);
 
-  await page.getByRole('button', { name: 'AI assistant' }).click();
+  await page.getByRole('button', { name: 'AI assistant', exact: true }).click();
   await expect(page.getByRole('complementary', { name: 'Library' })).toBeVisible();
   await expect(page.getByRole('complementary', { name: 'AI assistant' })).toBeVisible();
 
   const libraryToggle = page.getByRole('button', { name: 'Library' });
   const librarySlot = page.locator('.library-panel-slot');
   const openLibraryWidth = await librarySlot.evaluate((element) => element.getBoundingClientRect().width);
-  await libraryToggle.click();
-  await page.waitForTimeout(70);
-  const closingLibraryWidth = await librarySlot.evaluate((element) => element.getBoundingClientRect().width);
-  expect(closingLibraryWidth).toBeGreaterThan(0);
-  expect(closingLibraryWidth).toBeLessThan(openLibraryWidth);
-  await expect.poll(() => librarySlot.evaluate((element) => element.getBoundingClientRect().width)).toBeLessThan(1);
+  await checkAnimatedCollapse(libraryToggle, librarySlot, openLibraryWidth);
   await libraryToggle.click();
   await expect.poll(() => librarySlot.evaluate((element) => element.getBoundingClientRect().width)).toBeGreaterThan(openLibraryWidth - 2);
 
-  const aiToggle = page.getByRole('button', { name: 'AI assistant' });
+  const aiToggle = page.getByRole('button', { name: 'AI assistant', exact: true });
   const aiSlot = page.locator('.ai-panel-slot');
   const openAiWidth = await aiSlot.evaluate((element) => element.getBoundingClientRect().width);
-  await aiToggle.click();
-  await page.waitForTimeout(70);
-  const closingAiWidth = await aiSlot.evaluate((element) => element.getBoundingClientRect().width);
-  expect(closingAiWidth).toBeGreaterThan(0);
-  expect(closingAiWidth).toBeLessThan(openAiWidth);
-  await expect.poll(() => aiSlot.evaluate((element) => element.getBoundingClientRect().width)).toBeLessThan(1);
+  await checkAnimatedCollapse(aiToggle, aiSlot, openAiWidth);
   await aiToggle.click();
   await expect.poll(() => aiSlot.evaluate((element) => element.getBoundingClientRect().width)).toBeGreaterThan(openAiWidth - 2);
 
@@ -191,12 +247,13 @@ test('streams an AI answer without persisting the provider key', async ({ page }
     }));
     localStorage.setItem('markinote.apiKey', 'legacy-e2e-key');
   });
-  await page.getByRole('button', { name: /AI assistant|AI 助手/ }).click();
+  await page.getByRole('button', { name: /^(AI assistant|AI 助手)$/ }).click();
   await page.getByRole('button', { name: /More AI actions|更多 AI 操作/ }).click();
   await page.getByRole('menuitem', { name: /AI settings|AI 设置/ }).click();
   await expect(page.getByRole('checkbox', { name: /Allow this chat to modify documents|允许本次对话修改文档/ })).not.toBeChecked();
   await expect(page.locator('.composer-meta')).not.toContainText('/5');
   await page.getByPlaceholder('sk-…').fill('page-memory-e2e-key');
+  await page.getByRole('button', { name: /Close: AI settings|关闭: AI 设置/ }).click();
   await page.getByPlaceholder(/Ask about docs|询问文档/).fill('Say hello');
   await page.getByRole('button', { name: /^Send$|^发送$/ }).click();
   await expect(page.getByText('Hello from AI')).toBeVisible();
@@ -214,7 +271,7 @@ test('streams an AI answer without persisting the provider key', async ({ page }
   expect(persisted.values).not.toMatch(/page-memory-e2e-key|legacy-versioned-e2e-key|legacy-e2e-key/u);
 
   await page.reload();
-  const restoredAiToggle = page.getByRole('button', { name: /AI assistant|AI 助手/ });
+  const restoredAiToggle = page.getByRole('button', { name: /^(AI assistant|AI 助手)$/ });
   if (await restoredAiToggle.getAttribute('aria-expanded') !== 'true') await restoredAiToggle.click();
   const restoredAiPanel = testInfo.project.name === 'mobile-chrome'
     ? page.getByRole('dialog', { name: /AI assistant|AI 助手/ })
@@ -317,7 +374,7 @@ test('restores versioned layout preferences and exposes keyboard resize controls
     await expect(page.locator('.cm-content')).toBeFocused();
     await testInfo.attach('workspace-desktop', { body: await page.screenshot({ animations: 'disabled' }), contentType: 'image/png' });
   } else {
-    const aiToggle = page.getByRole('button', { name: 'AI assistant' });
+    const aiToggle = page.getByRole('button', { name: 'AI assistant', exact: true });
     await aiToggle.click();
     await expect(aiToggle).toHaveAttribute('aria-expanded', 'true');
     await expect(page.getByRole('complementary', { name: 'Library' })).toHaveCount(0);
@@ -336,7 +393,7 @@ test('keeps the workspace usable across phone, tablet, laptop, and desktop width
   const viewports = [
     { name: 'phone', width: 320, height: 720, splitOrientation: null },
     { name: 'tablet', width: 768, height: 1024, splitOrientation: 'horizontal' },
-    { name: 'laptop', width: 1024, height: 768, splitOrientation: 'horizontal' },
+    { name: 'laptop', width: 1024, height: 768, splitOrientation: 'vertical' },
     { name: 'desktop', width: 1440, height: 900, splitOrientation: 'vertical' },
   ] as const;
 
@@ -373,7 +430,7 @@ test('keeps the workspace usable across phone, tablet, laptop, and desktop width
         // Fractional device pixels can make flush edges differ slightly even
         // when neither the control nor its drawer overflows the viewport.
         .toBeLessThanOrEqual((drawerBounds?.x ?? 0) + (drawerBounds?.width ?? 0) + 2);
-      const aiToggle = page.getByRole('button', { name: /AI assistant|AI 助手/ });
+      const aiToggle = page.getByRole('button', { name: /^(AI assistant|AI 助手)$/ });
       await aiToggle.click();
       await expect(page.getByRole('dialog', { name: /AI assistant|AI 助手/ })).toBeVisible();
       await page.keyboard.press('Escape');

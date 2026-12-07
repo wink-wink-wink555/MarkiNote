@@ -112,6 +112,20 @@ def test_read_file_truncates_oversized_content(
     assert "abcdef" not in result
 
 
+def test_read_file_byte_continuation_preserves_utf8(
+    tool_context: tuple[Path, BackupManager], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    library, manager = tool_context
+    (library / "note.md").write_text("甲乙丙", encoding="utf-8")
+    monkeypatch.setattr(tools, "MAX_TOOL_FILE_BYTES", 5)
+    first, _ = tools.execute_tool("read_file", {"path": "note.md"}, library, manager)
+    assert "start_byte=3" in first and first.endswith("甲")
+    second, _ = tools.execute_tool("read_file", {"path": "note.md", "start_byte": 3}, library, manager)
+    assert "start_byte=6" in second and second.endswith("乙")
+    third, _ = tools.execute_tool("read_file", {"path": "note.md", "start_byte": 6}, library, manager)
+    assert third.endswith("丙")
+
+
 def test_write_and_edit_tools_enforce_content_contracts(
     tool_context: tuple[Path, BackupManager],
     monkeypatch: pytest.MonkeyPatch,
@@ -119,15 +133,19 @@ def test_write_and_edit_tools_enforce_content_contracts(
     library, manager = tool_context
     note = library / "note.md"
     note.write_text("first first", encoding="utf-8")
+    group = manager.create_operation_group("conversation")
+    denied, backup = tools.execute_tool("write_file", {"path": "note.md", "content": "no backup"}, library, manager)
+    assert denied and backup is None and note.read_text(encoding="utf-8") == "first first"
 
     result, backup = tools.execute_tool(
         "write_file",
         {"path": "note.md", "content": "replaced"},
         library,
         manager,
+        group,
     )
     assert result
-    assert backup == {"type": "write_file", "path": "note.md", "operation_index": None}
+    assert backup == {"type": "write_file", "path": "note.md", "operation_index": 0}
     assert note.read_text(encoding="utf-8") == "replaced"
 
     result, backup = tools.execute_tool(
@@ -135,9 +153,10 @@ def test_write_and_edit_tools_enforce_content_contracts(
         {"path": "note.md", "old_text": "replaced", "new_text": "first first"},
         library,
         manager,
+        group,
     )
     assert result
-    assert backup == {"type": "edit_file", "path": "note.md", "operation_index": None}
+    assert backup == {"type": "edit_file", "path": "note.md", "operation_index": 1}
     assert note.read_text(encoding="utf-8") == "first first"
 
     result, _ = tools.execute_tool(
@@ -145,9 +164,10 @@ def test_write_and_edit_tools_enforce_content_contracts(
         {"path": "note.md", "old_text": "first", "new_text": "changed"},
         library,
         manager,
+        group,
     )
     assert result
-    assert note.read_text(encoding="utf-8") == "changed first"
+    assert note.read_text(encoding="utf-8") == "first first"
 
     invalid_calls = (
         ("write_file", {"path": "note.md", "content": b"bytes"}),
@@ -179,15 +199,17 @@ def test_create_file_and_folder_cover_success_and_collision_paths(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     library, manager = tool_context
+    group = manager.create_operation_group("conversation")
 
     result, backup = tools.execute_tool(
         "create_folder",
         {"path": "notes"},
         library,
         manager,
+        group,
     )
     assert result
-    assert backup == {"type": "create_folder", "path": "notes", "operation_index": None}
+    assert backup == {"type": "create_folder", "path": "notes", "operation_index": 0}
     assert (library / "notes").is_dir()
 
     result, backup = tools.execute_tool(
@@ -195,9 +217,10 @@ def test_create_file_and_folder_cover_success_and_collision_paths(
         {"path": "notes/new.md", "content": "hello"},
         library,
         manager,
+        group,
     )
     assert result
-    assert backup == {"type": "create_file", "path": "notes/new.md", "operation_index": None}
+    assert backup == {"type": "create_file", "path": "notes/new.md", "operation_index": 1}
     assert (library / "notes" / "new.md").read_text(encoding="utf-8") == "hello"
 
     invalid_calls = (
@@ -219,6 +242,7 @@ def test_create_file_and_folder_cover_success_and_collision_paths(
         {"path": "notes/large.md", "content": "1234"},
         library,
         manager,
+        group,
     )
     assert result
     assert backup is None
@@ -267,6 +291,7 @@ def test_move_tool_validates_destinations_and_moves_exactly_once(
     tool_context: tuple[Path, BackupManager],
 ) -> None:
     library, manager = tool_context
+    group = manager.create_operation_group("conversation")
     (library / "source.md").write_text("text", encoding="utf-8")
     (library / "target").mkdir()
     (library / "taken.md").write_text("occupied", encoding="utf-8")
@@ -289,6 +314,7 @@ def test_move_tool_validates_destinations_and_moves_exactly_once(
         {"source": "source.md", "target": "target"},
         library,
         manager,
+        group,
     )
     assert result
     assert backup and backup["target"] == "target/source.md"
@@ -300,6 +326,7 @@ def test_move_tool_validates_destinations_and_moves_exactly_once(
         {"source": "target/source.md", "target": ""},
         library,
         manager,
+        group,
     )
     assert result
     assert backup and backup["target"] == "source.md"

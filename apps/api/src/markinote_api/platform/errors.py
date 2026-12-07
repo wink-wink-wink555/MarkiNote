@@ -10,7 +10,12 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from markinote_api.modules.documents.errors import DocumentError
+from markinote_api.modules.documents.errors import (
+    DocumentConflict,
+    DocumentError,
+    DocumentPreconditionRequired,
+)
+from markinote_api.platform.metrics import DOCUMENT_PRECONDITION_FAILURES
 
 
 class ProblemDetails(BaseModel):
@@ -51,6 +56,11 @@ def problem_payload(request: Request, problem: Problem) -> dict[str, Any]:
 def install_exception_handlers(app: FastAPI) -> None:
     @app.exception_handler(DocumentError)
     async def handle_document_error(request: Request, error: DocumentError) -> JSONResponse:
+        if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
+            if isinstance(error, DocumentPreconditionRequired):
+                DOCUMENT_PRECONDITION_FAILURES.labels("required").inc()
+            elif isinstance(error, DocumentConflict):
+                DOCUMENT_PRECONDITION_FAILURES.labels("stale").inc()
         problem = Problem(
             status=error.status_code,
             code=error.code,

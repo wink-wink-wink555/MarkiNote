@@ -17,6 +17,7 @@ export interface DropdownMenuItem {
   icon?: ReactNode;
   className?: string;
   disabled?: boolean;
+  checked?: boolean;
   onSelect: () => void;
 }
 
@@ -239,7 +240,8 @@ export function DropdownMenu({
         <button
           key={item.id}
           type="button"
-          role="menuitem"
+          role={item.checked === undefined ? 'menuitem' : 'menuitemcheckbox'}
+          aria-checked={item.checked}
           data-menu-index={index}
           tabIndex={!item.disabled && index === activeIndex ? 0 : -1}
           className={item.className}
