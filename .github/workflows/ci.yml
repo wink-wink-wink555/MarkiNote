@@ -29,7 +29,7 @@ jobs:
       MARKINOTE_ENVIRONMENT: test
     steps:
       - name: Check out source
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Configure runtime paths
         shell: bash
@@ -109,7 +109,7 @@ jobs:
       MARKINOTE_ENVIRONMENT: test
     steps:
       - name: Check out source
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Configure runtime paths
         shell: pwsh
@@ -170,7 +170,7 @@ jobs:
         working-directory: apps/web
     steps:
       - name: Check out source
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Node
         uses: actions/setup-node@v4
@@ -223,7 +223,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Check out source
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -330,7 +330,7 @@ jobs:
     timeout-minutes: 25
     steps:
       - name: Check out source
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -442,7 +442,7 @@ jobs:
       MARKINOTE_TRUSTED_HOSTS: '["testserver","127.0.0.1","localhost"]'
     steps:
       - name: Check out source
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Configure runtime paths
         shell: bash
@@ -519,7 +519,7 @@ jobs:
       MARKINOTE_DATABASE_URL: sqlite:////data/state/markinote.db
     steps:
       - name: Check out source
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Buildx
         uses: docker/setup-buildx-action@v3
@@ -784,7 +784,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Check out full history
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
